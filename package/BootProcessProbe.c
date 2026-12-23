@@ -61,7 +61,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"Preferences",
 	"audiomxd",
 	"iconservicesagent",
-	"launchservicesd",
+	"lsd",
 };
 
 struct fuxi_prev_thr {
