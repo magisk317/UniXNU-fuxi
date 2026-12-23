@@ -14,7 +14,7 @@ index 0c9cfd9..dd49fc8 100644
  
  #if (DEVELOPMENT || DEBUG)
  #include <kern/debug.h>
-@@ -1308,11 +1313,250 @@ bsdinit_task(void)
+@@ -1308,11 +1313,266 @@ bsdinit_task(void)
  	lock_trace = 1;
  }
  
@@ -22,6 +22,7 @@ index 0c9cfd9..dd49fc8 100644
 +/* Mach-private declarations hidden from BSD_BUILD. */
 +extern processor_t thread_bind(processor_t processor);
 +extern void thread_terminate_self(void);
++extern unsigned int fuxi_qud_verdict[8];
 +
 +/* Late scheduler service for the existing DWC3 core: no new device init,
 + * DMA allocation, IRQ handler, filesystem or display-driver dependency.
@@ -186,14 +187,29 @@ index 0c9cfd9..dd49fc8 100644
 +		goto stopped;
 +	}
 +
++	/* qcom_usb_debug_init's acquire() hard-gates on the boot CPU, but the
++	 * console_resume() caller runs on whatever CPU bsd_init migrated to;
++	 * that timing lottery left native.status all-zero (refused acquire)
++	 * on recent boots. This worker is already bound to boot_cpu_id, so it
++	 * re-runs the idempotent init here and only then reads the verdict. */
++	if (!qcom_usb_debug_init()) {
++		printf("QCOM USB WORKER init refused cpu=%d master=%d\n", cpu_number(), boot_cpu_id);
++	}
 +	qcom_usb_debug_get_status(&status);
++	fuxi_qud_verdict[0] = status.phase;
++	fuxi_qud_verdict[1] = status.error;
++	fuxi_qud_verdict[2] = status.qcom_result;
++	fuxi_qud_verdict[3] = status.domain_result;
++	fuxi_qud_verdict[4] = status.domain_stage;
++	fuxi_qud_verdict[5] = status.dma_mode;
++	__atomic_store_n(&fuxi_qud_verdict[7], 0xA5A5u, __ATOMIC_RELEASE);
 +	if (status.phase != QCOM_USB_DEBUG_ACTIVE) {
-+		printf("QCOM USB WORKER unavailable phase=%u error=%u\n", status.phase, status.error);
++		printf("QCOM USB WORKER unavailable phase=%u error=%u qc=%u dom=%u\n", status.phase, status.error, status.qcom_result, status.domain_result);
 +		goto stopped;
 +	}
 +	__atomic_store_n(&qcom_usb_worker_state, 2u, __ATOMIC_RELEASE);
-+	printf("QCOM USB WORKER active cpu=%d period_ms=5 buffer=%llu\n",
-+	    cpu_number(), (unsigned long long)status.buffer_capacity);
++	printf("QCOM USB WORKER active cpu=%d qc=%u dom=%u buffer=%llu\n",
++	    cpu_number(), status.qcom_result, status.domain_result, (unsigned long long)status.buffer_capacity);
 +	if (PE_parse_boot_argn("qcom-usb-ctl", &control_enabled, sizeof(control_enabled)) &&
 +	    control_enabled == 1) {
 +		if (!qcom_usb_debug_control_start()) {
@@ -269,17 +285,19 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 3a49734..5ba54d0 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -47,6 +47,9 @@
+@@ -47,6 +47,11 @@
  #include <kern/cpu_data.h>
  #include <kern/sched_prim.h>
  #include <libkern/section_keywords.h>
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +#include <QcomXnuUsbDebug.h>
 +#endif
++extern void fuxi_console_tap_char(char);
++extern void fuxi_console_tap_write(const char *, unsigned long);
  
  #if __arm64__
  #include <machine/machine_routines.h>
-@@ -525,6 +528,23 @@ console_resume()
+@@ -525,6 +530,24 @@ console_resume()
  void
  console_write(char *str, int size)
  {
@@ -295,6 +313,7 @@ index 3a49734..5ba54d0 100644
 +				bytes = 16384;
 +			}
 +			(void)qcom_usb_debug_write(str + offset, (size_t)bytes);
++			fuxi_console_tap_write(str + offset, (unsigned long)bytes);
 +			offset += bytes;
 +		}
 +	}
@@ -303,13 +322,14 @@ index 3a49734..5ba54d0 100644
  	if (disableConsoleOutput) {
  		return;
  	}
-@@ -610,6 +630,11 @@ console_write(char *str, int size)
+@@ -610,6 +634,12 @@ console_write(char *str, int size)
  void
  console_write_unbuffered(char c)
  {
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +	/* Tee raw bytes once, before the selected console's CRLF expansion. */
 +	qcom_usb_debug_putc(c);
++	fuxi_console_tap_char(c);
 +#endif
 +
  	if (disableConsoleOutput) {
@@ -372,34 +392,38 @@ diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
 index 2fc6931..b8bb5e7 100644
 --- a/osfmk/kern/printf.c
 +++ b/osfmk/kern/printf.c
-@@ -922,6 +922,10 @@ vprintf(const char *fmt, va_list ap)
+@@ -922,6 +922,12 @@ vprintf(const char *fmt, va_list ap)
  #define sptm_serial_putc(c)
  #endif
  
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +#include <QcomXnuUsbDebug.h>
 +#endif
++extern void fuxi_console_tap_char(char);
++extern void fuxi_console_tap_write(const char *, unsigned long);
 +
  void
  consdebug_putc(char c)
  {
-@@ -931,6 +935,9 @@ consdebug_putc(char c)
+@@ -931,6 +937,10 @@ consdebug_putc(char c)
  
  	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
  	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +		if (PE_kputc != qcom_usb_debug_putc)
 +#endif
++		fuxi_console_tap_char(c);
  		PE_kputc(c);
  	} else if (!console_is_serial() && (PE_kputc == NULL)) {
  		/* Use SPTM's serial interface for early serial output. */
-@@ -947,6 +954,9 @@ consdebug_putc_unbuffered(char c)
+@@ -947,6 +955,10 @@ consdebug_putc_unbuffered(char c)
  
  	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
  	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +		if (PE_kputc != qcom_usb_debug_putc)
 +#endif
++		fuxi_console_tap_char(c);
  		PE_kputc(c);
  	} else if (!console_is_serial() && (PE_kputc == NULL)) {
  		/* Use SPTM's serial interface for early serial output. */
@@ -407,17 +431,19 @@ diff --git a/pexpert/arm/pe_kprintf.c b/pexpert/arm/pe_kprintf.c
 index fea9411..785b2b4 100644
 --- a/pexpert/arm/pe_kprintf.c
 +++ b/pexpert/arm/pe_kprintf.c
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,11 @@
  #include <kern/simple_lock.h>
  #include <os/log_private.h>
  #include <libkern/section_keywords.h>
 +#if (DEVELOPMENT || DEBUG) && defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
 +#include <QcomXnuUsbDebug.h>
 +#endif
++extern void fuxi_console_tap_char(char);
++extern void fuxi_console_tap_write(const char *, unsigned long);
  
  /* Globals */
  typedef void (*PE_kputc_t)(char);
-@@ -30,6 +33,26 @@ SECURITY_READ_ONLY_LATE(bool) disable_kprintf_output = true;
+@@ -30,6 +36,27 @@ SECURITY_READ_ONLY_LATE(bool) disable_kprintf_output = true;
  SECURITY_READ_ONLY_LATE(bool) disable_iolog_serial_output = false;
  SECURITY_READ_ONLY_LATE(bool) enable_dklog_serial_output = false;
  
@@ -431,6 +457,7 @@ index fea9411..785b2b4 100644
 +		PE_kputc(c);
 +		return;
 +	}
++	fuxi_console_tap_char(c);
 +	qcom_usb_debug_putc(c);
 +	if (PE_kputc && PE_kputc != qcom_usb_debug_putc) {
 +		PE_kputc(c);
@@ -456,7 +483,7 @@ index fea9411..785b2b4 100644
  }
  // Do this early, so other code can depend on whether kprintf is enabled.
  STARTUP(TUNABLES, STARTUP_RANK_LAST, PE_init_kprintf_config);
-@@ -73,6 +101,12 @@ PE_init_kprintf(void)
+@@ -73,6 +105,12 @@ PE_init_kprintf(void)
  		 */
  		PE_kputc = console_write_unbuffered;
  	}

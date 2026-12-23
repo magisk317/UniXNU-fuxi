@@ -40,6 +40,9 @@ ALLOWED_IMPORTS = {
     '_memcpy',
     '_memset',
     '_memset_pattern16',
+    # Fuxi board wiring: the on-screen verdict box defined by
+    # fuxi-screen-console.patch (printf.c) next to the log tap ring.
+    '_fuxi_qud_verdict',
 }
 
 REQUIRED_EXPORTS = {
@@ -195,6 +198,225 @@ def main() -> None:
     if old_pixels not in shot_text or old_capture not in shot_text:
         raise SystemExit(f'Unexpected QcomUsbScreenshot.c layout in {shot_src}')
     shot_src.write_text(shot_text.replace(old_pixels, new_pixels, 1).replace(old_capture, new_capture, 1))
+
+    helpers = '''/* ---- fuxi board recovery (owner ruling 2026-12-22) --------------------
+ * ABL hands fastboot-mode USB over with its clock state half dismantled:
+ * it always clears the eUSB2 PHY 38.4 MHz reference-clock gate
+ * (tcsr_usb2_clkref_en @ 0x01fd5118, cleared at ExitBootServices) so a
+ * fully qualified core still cannot answer in USB, and depending on the
+ * boot path it may leave the qusb2-phy/USB30 GDSCs collapsed. Re-open the
+ * refclk gate on every path and, when qualification refused on power or
+ * clock state, run the power-on that the board's Linux gcc driver (and
+ * this tree's QcomDwc3 host driver) performs, then re-qualify once.
+ * Provenance: QcomDwc3.cpp powerRails/gdsc/clocksAndResets/phyInit order
+ * plus the fusb usb-log legacy platformPrepare TCSR evidence. ---- */
+extern unsigned int fuxi_qud_verdict[8];
+#define FUXI_TCSR_BASE 0x01fd5000ULL
+#define FUXI_EUSB2_BASE 0x088e3000ULL
+#define FUXI_GDSCR_PHY 0x50018u
+#define FUXI_GDSCR_USB30 0x39004u
+#define FUXI_BCR_USB30 0x39000u
+#define FUXI_BCR_QUSB2PHY 0x12000u
+static vm_offset_t fuxi_tcsr_va, fuxi_eusb2_va;
+/* Boot-freeze telemetry: the QUD-V box keeps redrawing verdict[6] for
+ * 130s, so if a register access dies the ladder freezes at the last
+ * completed step and names the fatal stage. */
+#define FUXI_STEP(b) do { __atomic_fetch_or(&fuxi_qud_verdict[6], (b), __ATOMIC_RELEASE); barrier(0); } while (0)
+
+static volatile uint32_t *fuxi_gcc(uint32_t off)
+{
+    return (volatile uint32_t *)(uintptr_t)(native.gcc_va + off);
+}
+static void fuxi_gcc_update(uint32_t off, uint32_t clear, uint32_t set)
+{
+    volatile uint32_t *p = fuxi_gcc(off);
+    barrier(0); *p = (*p & ~clear) | set; barrier(0);
+}
+static int fuxi_gcc_wait(uint32_t off, uint32_t mask, uint32_t want, unsigned int total_us)
+{
+    volatile uint32_t *p = fuxi_gcc(off);
+    unsigned int waited;
+    for (waited = 0; waited < total_us; waited += 100) {
+        barrier(0);
+        if ((*p & mask) == want) return 1;
+        delay_us(0, 100);
+    }
+    barrier(0);
+    return (*p & mask) == want;
+}
+static int fuxi_gdsc(uint32_t off)
+{
+    fuxi_gcc_update(off, 1u, 1u << 11); /* SW_COLLAPSE off, RETAIN_FF_ENABLE on */
+    return fuxi_gcc_wait(off, 0x80000000u, 0x80000000u, 100000);
+}
+static void fuxi_bcr_toggle(uint32_t off, unsigned int hold_us)
+{
+    fuxi_gcc_update(off, 0, 1u);
+    delay_us(0, hold_us);
+    fuxi_gcc_update(off, 1u, 0);
+}
+static int fuxi_rcg(uint32_t cmd, uint32_t cfg)
+{
+    volatile uint32_t *c = fuxi_gcc(cmd);
+    barrier(0);
+    if ((c[1] & 0x71fu) == cfg) return 1;
+    c[1] = (c[1] & ~0x71fu) | cfg;
+    barrier(0);
+    c[0] |= 1u;
+    barrier(0);
+    return fuxi_gcc_wait(cmd, 1u, 0, 1000);
+}
+static int fuxi_branch(uint32_t off)
+{
+    fuxi_gcc_update(off, 0, 1u);
+    return fuxi_gcc_wait(off, 0x80000000u, 0, 100000);
+}
+static uint32_t fuxi_tcsr_read(uint32_t off)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(fuxi_tcsr_va + off);
+    uint32_t v;
+    barrier(0); v = *p; barrier(0);
+    return v;
+}
+static void fuxi_tcsr_rmw(uint32_t off, uint32_t set)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(fuxi_tcsr_va + off);
+    barrier(0); *p = *p | set; barrier(0);
+}
+static void fuxi_eusb2_init(void)
+{
+    static const uint16_t offs[]  = {0x94,0x50,0x54,0x130,0x98,0xb8,0x54,0x5c,
+                                     0x60,0x60,0x58,0x68,0x68,0x6c,0x70,0x6c};
+    static const uint16_t masks[] = {0x02,0x02,0x09,0x04,0x40,0x01,0x70,0xff,
+                                     0x0f,0xf0,0xfe,0xfc,0x03,0x1f,0x07,0xc0};
+    static const uint16_t vals[]  = {0x02,0x02,0x09,0x04,0x00,0x01,0x40,0xc8,
+                                     0x00,0x00,0x00,0x20,0x01,0x10,0x00,0x40};
+    unsigned int i;
+    if (!fuxi_eusb2_va) return;
+    for (i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+        volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(fuxi_eusb2_va + offs[i]);
+        barrier(0); *p = (*p & ~(uint32_t)masks[i]) | vals[i]; barrier(0);
+    }
+}
+static int fuxi_usb_power_on(void)
+{
+    if (!fuxi_tcsr_va) return 0;
+    FUXI_STEP(0x10u);
+    if (!fuxi_gdsc(FUXI_GDSCR_PHY)) return 0;
+    FUXI_STEP(0x20u);
+    if (!fuxi_gdsc(FUXI_GDSCR_USB30)) return 0;
+    FUXI_STEP(0x40u);
+    fuxi_bcr_toggle(FUXI_BCR_USB30, 20);
+    FUXI_STEP(0x80u);
+    if (!fuxi_rcg(0x3902c, (1u << 8) | 5u)) return 0;
+    FUXI_STEP(0x100u);
+    if (!fuxi_rcg(0x39044, 0)) return 0;
+    FUXI_STEP(0x200u);
+    if (!fuxi_branch(0x39088)) return 0;
+    FUXI_STEP(0x400u);
+    if (!fuxi_branch(0x39018)) return 0;
+    FUXI_STEP(0x800u);
+    if (!fuxi_branch(0x3908c)) return 0;
+    FUXI_STEP(0x1000u);
+    if (!fuxi_branch(0x39024)) return 0;
+    FUXI_STEP(0x2000u);
+    if (!fuxi_branch(0x39028)) return 0;
+    FUXI_STEP(0x4000u);
+    fuxi_tcsr_rmw(0x118, 1u);
+    fuxi_tcsr_rmw(0x108, 1u);
+    delay_us(0, 100);
+    FUXI_STEP(0x8000u);
+    fuxi_bcr_toggle(FUXI_BCR_QUSB2PHY, 150);
+    FUXI_STEP(0x10000u);
+    fuxi_eusb2_init();
+    delay_us(0, 1000);
+    FUXI_STEP(0x20000u);
+    return 1;
+}
+/* ---- end fuxi board recovery ---- */
+'''
+
+    # fuxi board recovery (owner ruling 2026-12-22): re-open the TCSR eUSB2
+    # 38.4 MHz refclk gate ABL clears at ExitBootServices (a qualified core
+    # with a dead PHY never enumerates), and on a power/clock-state refusal
+    # run the board GDSC+clock power-on once, then re-qualify.
+    dbg_src = staged / 'kernel/QcomXnuUsbDebug.c'
+    dbg_text = dbg_src.read_text()
+    helper_anchor = 'int qcom_usb_debug_init(void)\n{'
+    map_anchor = (
+        '    if (!native.gcc_va || !native.usb_va || !native.smmu_va) {\n'
+        '        fail(QCOM_USB_DEBUG_MAP_FAILED, 0); goto out;\n'
+        '    }\n'
+    )
+    refclk_op = '''
+    /* fuxi: re-open the eUSB2 refclk gate on every path (idempotent),
+     * freeze the inherited power state into verdict slots 3..5 (the
+     * boot-CPU worker overwrites them from native.status only when init
+     * completes, so a mid-init bus death keeps the raw GDSC_PHY,
+     * GDSC_USB30 and TCSR 0x118 on screen), and when the GDSCs arrived
+     * collapsed run the power-on BEFORE the inherited-state inspection
+     * touches DWC3 at all. verdict[6] ladder: 0x1 tcsr readable,
+     * 0x2 ABL cleared the refclk gate, 0x8 inspection returned,
+     * 0x10..0x20000 power-on stages, 0x40000/0x80000 retry inspection
+     * entered/returned with its result in bits 24..31, 0x100000 init
+     * reached the qualified bring-up. */
+    fuxi_tcsr_va = ml_io_map((vm_offset_t)FUXI_TCSR_BASE, 0x1000u);
+    fuxi_eusb2_va = ml_io_map((vm_offset_t)FUXI_EUSB2_BASE, 0x200u);
+    if (fuxi_tcsr_va) {
+        uint32_t fuxi_refclk = fuxi_tcsr_read(0x118);
+        FUXI_STEP(0x1u);
+        if (!(fuxi_refclk & 1u)) {
+            FUXI_STEP(0x2u);
+            fuxi_tcsr_rmw(0x118, 1u);
+            delay_us(0, 100);
+        }
+        fuxi_qud_verdict[3] = *fuxi_gcc(FUXI_GDSCR_PHY);
+        fuxi_qud_verdict[4] = *fuxi_gcc(FUXI_GDSCR_USB30);
+        fuxi_qud_verdict[5] = fuxi_refclk;
+        barrier(0);
+        if (((*fuxi_gcc(FUXI_GDSCR_PHY) >> 31) & 1u) == 0 ||
+            ((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) == 0) {
+            fuxi_usb_power_on();
+        }
+    }
+'''
+    refuse_anchor = (
+        '    if (result != QusbQualified) {\n'
+        "        /* In particular do not wake a clock-gated old DMA engine: the native\n"
+        '         * kernel cannot prove ABL\'s original DMA buffers are still retained. */\n'
+        '        fail(QCOM_USB_DEBUG_INHERITED_STATE_REFUSED, 0); goto out;\n'
+        '    }\n'
+    )
+    refuse_op = '''
+    if (result != QusbQualified) {
+        FUXI_STEP(0x8u);
+        if (result == QusbPowerDomainOff || result == QusbResetAsserted ||
+            result == QusbClockOff) {
+            FUXI_STEP(0x40000u);
+            if (((__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE)) & 0x20000u) == 0) {
+                fuxi_usb_power_on();
+            }
+            QUSB_RESULT fuxi_retry = QcomUsbInspectInherited(physical_read, 0, &inherited);
+            __atomic_fetch_or(&fuxi_qud_verdict[6],
+                0x80000u | (((unsigned int)fuxi_retry & 0xffu) << 24), __ATOMIC_RELEASE);
+            barrier(0);
+            if (fuxi_retry == QusbQualified) result = QusbQualified;
+        }
+        if (result != QusbQualified) {
+            /* In particular do not wake a clock-gated old DMA engine: the native
+             * kernel cannot prove ABL's original DMA buffers are still retained. */
+            fail(QCOM_USB_DEBUG_INHERITED_STATE_REFUSED, 0); goto out;
+        }
+    }
+    FUXI_STEP(0x100000u);
+'''
+    for anchor in (helper_anchor, map_anchor, refuse_anchor):
+        if dbg_text.count(anchor) != 1:
+            raise SystemExit(f'QcomXnuUsbDebug.c fuxi-recovery anchor not unique in {dbg_src}')
+    dbg_text = dbg_text.replace(helper_anchor, helpers + helper_anchor, 1)
+    dbg_text = dbg_text.replace(map_anchor, map_anchor + refclk_op, 1)
+    dbg_text = dbg_text.replace(refuse_anchor, refuse_op, 1)
+    dbg_src.write_text(dbg_text)
 
     defines = [
         '-Oz',
