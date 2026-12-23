@@ -102,6 +102,15 @@ struct fuxi_watch_row {
 	uint64_t main_pc;
 	uint64_t main_lr;
 	uint64_t main_fp;
+	uint64_t main_msg;       // x0 at the mach_msg trap: the message buffer
+	uint32_t msg_bits;
+	uint32_t msg_size;
+	uint32_t msg_id;
+	unsigned msg_dest;       // header msgh_remote_port (name in this task's space)
+	unsigned msg_src;        // header msgh_local_port
+	int msg_peer_pid;        // header-dest receiver (-1 unresolved, 0 kernel)
+	int main_xr;             // KERN_* of the register-x3 dest translate (0=ok)
+	int msg_rc;              // KERN_* of the header read (-2 = not attempted)
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -316,6 +325,7 @@ scan_proc(proc_t p, void *arg)
 		wr->threads = total_thr;
 		wr->slide = slide;
 		wr->main_peer_pid = -1;
+		wr->msg_peer_pid = -1;
 	} else {
 		wr = NULL;
 	}
@@ -340,11 +350,13 @@ scan_proc(proc_t p, void *arg)
 		uint64_t pc = 0, lr = 0, fp = 0, opt = 0;
 		int64_t trap = 0;
 		unsigned dest_port = 0, rcv_port = 0;
+		uint64_t msg = 0;
 		arm_saved_state_t *upcb = thread->machine.upcb;
 		if (upcb && is_saved_state64(upcb)) {
 			pc = FUXI_STRIP_PC((uint64_t)get_saved_state_pc(upcb));
 			lr = FUXI_STRIP_PC((uint64_t)get_saved_state_lr(upcb));
 			fp = (uint64_t)get_saved_state_fp(upcb);
+			msg = (uint64_t)get_saved_state_reg(upcb, 0);
 			trap = (int64_t)get_saved_state_reg(upcb, 16);
 			opt = (uint64_t)get_saved_state_reg(upcb, 1);
 			dest_port = (unsigned)get_saved_state_reg(upcb, 3);
@@ -395,6 +407,7 @@ scan_proc(proc_t p, void *arg)
 				wr->main_pc = pc;
 				wr->main_lr = lr;
 				wr->main_fp = fp;
+				wr->main_msg = msg;
 				wr->main_trap = trap;
 				wr->main_opt = opt;
 				wr->main_dest_port = dest_port;
@@ -429,13 +442,70 @@ scan_proc(proc_t p, void *arg)
 
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
 		ipc_port_t port = IP_NULL;
-		if (ipc_port_translate_send(space, wr->main_dest_port, &port) == KERN_SUCCESS) {
+		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
+		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
+		if (xr == KERN_SUCCESS) {
 			if (ip_in_space(port, ipc_space_kernel)) {
 				wr->main_peer_pid = 0;
 			} else {
 				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
 			}
 			ip_mq_unlock(port);
+		}
+	}
+	if (wr) {
+		wr->msg_rc = -2;   /* header read not attempted this scan */
+		wr->msg_bits = 0;
+		wr->msg_size = 0;
+		wr->msg_dest = 0;
+		wr->msg_id = 0;
+		wr->msg_src = 0;
+		wr->msg_peer_pid = -1;
+	}
+	/* The message buffer is the record of a mach_msg wait; the registers
+	 * only hint. 64-bit mach_msg_header_t: bits@0 size@4 dest@8 src@16
+	 * id@24. A SEND|RCV wait (id != 0, dest != 0) is a request whose reply
+	 * never arrived: dest names the callee once translated, id names the
+	 * MIG routine. Same reader as the stack walk, off the task lock.
+	 */
+	if (wr && wr->has_main && wr->main_trap == -47 && space &&
+	    wr->main_msg && wr->main_msg < 0x8000000000ull) {
+		struct {
+			uint32_t bits;
+			uint32_t size;
+			uint32_t dest;
+			uint32_t local;
+			uint32_t voucher;
+			uint32_t id;
+		} h;
+		vm_map_t wmap = get_task_map_reference(task);
+
+		if (wmap != NULL) {
+			wr->msg_rc = (int)vm_map_read_user(wmap,
+			    (vm_map_address_t)wr->main_msg, &h, sizeof(h));
+			if (wr->msg_rc == KERN_SUCCESS) {
+				wr->msg_bits = h.bits;
+				wr->msg_size = h.size;
+				wr->msg_id = h.id;
+				wr->msg_dest = h.dest;
+				wr->msg_src = h.local;
+				if (h.dest != 0) {
+					ipc_port_t port = IP_NULL;
+
+					if (ipc_port_translate_send(space, (unsigned)h.dest, &port) == KERN_SUCCESS) {
+						if (ip_in_space(port, ipc_space_kernel)) {
+							wr->msg_peer_pid = 0;
+						} else {
+							wr->msg_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
+						}
+						ip_mq_unlock(port);
+					}
+				}
+			}
+			else {
+				wr->msg_size = 0;
+			}
+			vm_map_deallocate(wmap);
 		}
 	}
 	if (space) {
@@ -549,13 +619,14 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
-		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d] hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
+		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
-		    (long long)w->main_trap, (unsigned long long)w->main_opt,
+		    (long long)w->main_trap, (unsigned long long)w->main_msg,
+		    (unsigned long long)w->main_opt,
 		    w->main_dest_port, w->main_rcv_port,
-		    peer_buf, w->main_peer_pid, w->main_hint,
+		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
 		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
@@ -565,6 +636,23 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		if (w->main_fp && w->main_trap == -47) {
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
+			if (w->main_msg) {
+				char mpeer[20] = "-";
+
+				if (w->msg_peer_pid == 0) {
+					strlcpy(mpeer, "kernel", sizeof(mpeer));
+				} else if (w->msg_peer_pid > 0) {
+					proc_name(w->msg_peer_pid, mpeer, sizeof(mpeer));
+					if (!mpeer[0]) {
+						strlcpy(mpeer, "?", sizeof(mpeer));
+					}
+				}
+				printf("[fuxi-ui]   %s[%d] rpc rc=%d bits=0x%x size=%u id=0x%x "
+				    "dest=0x%x peer=%s[%d] src=0x%x\n",
+				    kWatchedProcs[i], w->pid, w->msg_rc, w->msg_bits,
+				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
+				    w->msg_peer_pid, w->msg_src);
+			}
 		}
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);
