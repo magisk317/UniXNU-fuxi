@@ -126,6 +126,9 @@ struct fuxi_watch_row {
 	unsigned prt_sorights;   // send-once rights
 	unsigned prt_msgcnt;     // imq_msgcount: messages queued on this port
 	uint64_t prt_kmsg;       // imq_messages.head: first queued entry (&kmsg->ikmsg_circle); 0 = empty
+	int64_t prt_kid;         // msgh_id of first queued kmsg, read under ip_mq lock (-1 = none)
+	uint32_t prt_kbits;      // msgh_bits of that kmsg
+	uint32_t prt_ksz;        // msgh_size of that kmsg
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -308,6 +311,7 @@ scan_proc(proc_t p, void *arg)
 		return PROC_RETURNED;
 	}
 	++ctx->procs_seen;
+	printf("[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
 	const int widx = watched_index(name);
@@ -350,6 +354,9 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_msgcnt = 0;
 		wr->prt_kmsg = 0;
 		wr->prt_made = -1;
+		wr->prt_kid = -1;
+		wr->prt_kbits = 0;
+		wr->prt_ksz = 0;
 	} else {
 		wr = NULL;
 	}
@@ -463,6 +470,9 @@ scan_proc(proc_t p, void *arg)
 	}
 
 	task_unlock(task);
+	if (wr) {
+		printf("[fsc] p=%d collected\n", wr->pid);
+	}
 
 	if (wr) {
 		wr->prt_tried = 0;
@@ -474,8 +484,12 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_msgcnt = 0;
 		wr->prt_kmsg = 0;
 		wr->prt_made = -1;
+		wr->prt_kid = -1;
+		wr->prt_kbits = 0;
+		wr->prt_ksz = 0;
 	}
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
+		printf("[fsc] p=%d xlate 0x%x\n", wr->pid, wr->main_dest_port);
 		ipc_port_t port = IP_NULL;
 		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
 		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
@@ -492,6 +506,16 @@ scan_proc(proc_t p, void *arg)
 			wr->prt_sorights = (unsigned)port->ip_sorights;
 			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
 			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
+			wr->prt_kid = -1;
+			if (wr->prt_msgcnt > 0) {
+				ipc_kmsg_t kmsg = ipc_kmsg_queue_first(&port->ip_messages.imq_messages);
+				if (kmsg != NULL) {
+					mach_msg_header_t *kh = ikm_header(kmsg);
+					wr->prt_kid = (int64_t)kh->msgh_id;
+					wr->prt_kbits = kh->msgh_bits;
+					wr->prt_ksz = (uint32_t)kh->msgh_size;
+				}
+			}
 #if MACH_ASSERT
 			wr->prt_made = (int)port->ip_made_pid;
 #endif
@@ -516,6 +540,7 @@ scan_proc(proc_t p, void *arg)
 	 */
 	if (wr && wr->has_main && wr->main_trap == -47 && space &&
 	    wr->main_msg && wr->main_msg < 0x8000000000ull) {
+		printf("[fsc] p=%d usrd\n", wr->pid);
 		struct {
 			uint32_t bits;
 			uint32_t size;
@@ -578,6 +603,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 	memset(&gSnap, 0, sizeof(gSnap));
 	gSnap.gen = ++gSnapGen;
+	printf("[fsc] gen=%u iterate\n", gSnap.gen);
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
 	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
@@ -699,12 +725,13 @@ fuxi_stall_diag_tick(unsigned sec)
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
 				if (w->prt_tried) {
-					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d\n",
+					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d kid=%lld kbits=0x%x ksz=%u\n",
 					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
 					    w->prt_ko, w->prt_recv, w->prt_srights, w->prt_sorights,
 
 					                        w->prt_msgcnt, w->prt_kmsg,
-					                        w->prt_made, w->main_xr);
+					                        w->prt_made, w->main_xr,
+					                        w->prt_kid, (unsigned)w->prt_kbits, w->prt_ksz);
 				}
 			}
 		}
