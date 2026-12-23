@@ -183,7 +183,6 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  "vsync=60",
   "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
@@ -196,11 +195,14 @@ kernel_args = [
   "dpu-scanout=2",
   "gpu-dcvs=1",
   "gpu-addon=1",
-  "usb=1",
+  # "usb=1",  # swapped out for the QUD debug console boot (single DWC3 owner); restore when usbmux is wanted (run9 boot.img kept as boot.img.run9)
+  "qcom-usb-debug=1",
+  "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
   "buttons=1",
+  "stall-exit=1",
   "backlight=1",
   "wifi=5",
   "touch-hid=1",
@@ -241,12 +243,13 @@ packed_data_ramdisk = true
 persistent_data = true
 
 [userdata]
-# Dedicated 140 GiB "unixnu" GPT partition (sda33, 4096-byte LBAs) carved at the
-# tail of LUN 0 (124331008 sectors) on 512 GB Xiaomi 13 (fuxi) for ~15.5 GiB
-# read-only root + 119 GiB (127.78 GB -> 128 GB in Settings) persistent APFS Data
-# + 1 GiB log reserve, keeping Android's userdata (sda32, 3110976..87630591) separate.
-first_lba = 87630592
-last_lba = 124331002
+# Dedicated 97.70 GiB "unixnu" GPT partition (LUN 0, 4096-byte LBAs) carved at
+# the tail of this 256 GB Xiaomi 13 (fuxi) for 15.37 GiB read-only root + 81
+# GiB persistent APFS Data (window max: 97.70 - 15.37 - 1 GiB log - 4 MiB guard) + 1 GiB log reserve, keeping the Android userdata
+# partition (sda32, 3110976..35878975, 125 GiB) separate. Entry array was
+# expanded 32->128 on device; both GPT copies rewritten (fuxi-tools/gpt-out).
+first_lba = 35878976
+last_lba = 61489146
 lba_bytes = 4096
 
 [adt.root.string]

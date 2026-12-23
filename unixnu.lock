@@ -15,6 +15,12 @@ commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"
 [source."IOStorageFamily"]
 commit = "7edb88fbae296fb7c8ce2f64e115e116e566d51c"
 
+[source."QcaBluetooth"]
+commit = "a47409377c4f150fa8a92e5c6199a1c9bb376e2b"
+
+[source."QcomDwc3"]
+commit = "f5edd26d8c539a4faff2c6de151ba4a3c8796bde"
+
 [source."QcomXnuUsbDebug"]
 commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"
 
