@@ -43,6 +43,9 @@ ALLOWED_IMPORTS = {
     # Fuxi board wiring: the on-screen verdict box defined by
     # fuxi-screen-console.patch (printf.c) next to the log tap ring.
     '_fuxi_qud_verdict',
+    # Fuxi board wiring: the SDAM reboot-reason cell leg defined by
+    # FuxiButtonProbe.cpp; the board glue routes REBOOT-FASTBOOT (mode==1) there.
+    '_fuxi_request_bootloader',
 }
 
 REQUIRED_EXPORTS = {

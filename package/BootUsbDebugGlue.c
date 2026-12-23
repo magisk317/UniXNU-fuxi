@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 int qcom_reset_request(int mode);
+int fuxi_request_bootloader(const char *why);   // FuxiButtonProbe.cpp: SDAM cell + reset
 int fuxi_audio_diag_run(unsigned int step);
 unsigned int fuxi_audio_diag_resources(void);
 unsigned int fuxi_modem_diag_resources(void);
@@ -17,7 +18,11 @@ unsigned int fuxi_modem_diag_resources(void);
 int
 qcom_reset_request(int mode)
 {
-    (void)mode;
+    /* mode 1 = SXNU_CONTROL_VERB_REBOOT_FASTBOOT: the SDAM reboot-reason cell makes ABL land
+     * in fastboot. Never returns when it works; only falls through if the probe is not armed. */
+    if (mode == 1 && fuxi_request_bootloader("qud ctrl") == 0) {
+        /* unreachable while fuxi_request_bootloader resets on success */
+    }
     __asm__ volatile(
         "msr daifset, #15\n"
         "movz w0, #9\n"

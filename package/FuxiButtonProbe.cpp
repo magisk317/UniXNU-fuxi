@@ -212,6 +212,14 @@ bool requestBootloader(const char *why) {
     }
 }
 
+// QUD control-channel REBOOT-FASTBOOT lands here through the board glue: the same SDAM-cell + reset
+// path as the stall and held-VolDown legs. Returns non-zero only when the cell write was impossible
+// (probe not armed yet), so the glue can fall back to the plain reset.
+extern "C" int fuxi_request_bootloader(const char *why) {
+    if (!gArb.core || !gObs.va || !gChn.va) return -1;
+    return requestBootloader(why) ? 0 : -1;
+}
+
 uint64_t nowNs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
