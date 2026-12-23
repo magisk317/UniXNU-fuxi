@@ -34,7 +34,7 @@
 
 1. 在你的 fork 仓库 Settings → Secrets 中配置：
    - `UNIXNU_UNIQUE_CHIP_ID`（8–16 位十六进制设备种子）
-   - `FUXI_A740_ZAP_MBN_B64`（从小米 13 `/vendor/firmware_mnt/image/a740_zap.{mdt,b00,b01,b02}` 拼接得到的 12,088 字节小米量产签名 `a740_zap.mbn` 的 base64，不入库）
+   - `FUXI_A740_ZAP_MBN_B64`（直接取设备 `/odm/firmware/a740_zap.mbn` 得到的 12,088 字节小米量产签名 `a740_zap.mbn` 的 base64（OS3.0.310 现役，sha256 c6e6297e05dd...；dmesg 实证 GPU 固件即由 odm 路径加载；`/vendor/firmware_mnt/image/` 下没有 a740_zap，且分片拼接只有 9,160 字节而非 12,088），不入库）
    - `FUXI_SENSORS_PACK_B64`（通过 `scripts/make-sensor-pack.py` 从小米 13 Android 分区打包的 `SSCPACK1` 传感器配置包经 `gzip` + `base64` 编码，用于 ADSP 传感器注册表，不入库）
    - `FUXI_FP_ENGINES_URL`（可选，自定义 FairPlay 引擎包 URL）
 2. 打开 Actions → **package** → **Run workflow**：
