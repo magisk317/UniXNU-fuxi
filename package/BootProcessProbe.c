@@ -45,7 +45,7 @@ extern void fuxi_stall_exit_request(const char *why);  // FuxiButtonProbe.cpp, s
 
 #define FUXI_TOP_CPU 5
 #define FUXI_TOP_MEM 5
-#define FUXI_WATCHED 8
+#define FUXI_WATCHED 9
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
 
@@ -61,6 +61,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"Preferences",
 	"audiomxd",
 	"iconservicesagent",
+	"launchservicesd",
 };
 
 struct fuxi_prev_thr {
