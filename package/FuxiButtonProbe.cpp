@@ -41,6 +41,8 @@ constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVol
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
 Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
 br_arbiter gArb;
+// stall-exit=1 (board.toml): a held VolDown or a stalled boot resets into fastboot without a key press.
+bool gStallExit = false;
 int gPon = -1, gGpio = -1;
 uint32_t gApids;
 volatile uint32_t gEvents;
@@ -185,6 +187,31 @@ bool setup() {
     return true;
 }
 
+// Write the PMIC reboot-reason cell to "bootloader" through the arbiter this probe already mapped, then PSCI SYSTEM_RESET
+// (the BootUsbDebugGlue qcom_reset_request conduit, inlined so no QUD build glue is required). ABL reads the cell and boots
+// into fastboot. BootResetCore host tests cover the cell math; the conduit was proven on this device (QUD reboot, 12-22).
+bool requestBootloader(const char *why) {
+    br_found f;
+    int rc = br_find(&gArb, &f);
+    printf("[fuxi-stall-exit] %s: sdam apid=%d find_rc=%d\n", why, f.apid, rc);
+    if (rc) return false;
+    uint8_t before = 0, after = 0;
+    rc = br_set_bootloader(gObs.va, gChn.va, &gArb, f.apid, &before, &after);
+    printf("[fuxi-stall-exit] %s: cell 0x%02x -> 0x%02x set_rc=%d, resetting now\n", why, before, after, rc);
+    if (rc) return false;
+    __asm__ volatile(
+        "msr daifset, #15\n"
+        "movz w0, #9\n"
+        "movk w0, #0x8400, lsl #16\n"
+        "mov x1, xzr\n"
+        "dsb sy\n"
+        "smc #0\n"
+        ::: "x0", "x1", "x2", "x3", "memory");
+    for (;;) {
+        __asm__ volatile("wfe" ::: "memory");
+    }
+}
+
 uint64_t nowNs() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -194,6 +221,9 @@ uint64_t nowNs() {
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-buttons");
     if (!setup()) return;
+    unsigned se = 0;
+    gStallExit = PE_parse_boot_argn("stall-exit", &se, sizeof se) && se == 1;
+    if (gStallExit) printf("[fuxi-stall-exit] armed: snapshot trigger + vol-down hold 7s\n");
     uint32_t seen = gEvents, last = 0;
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
@@ -248,6 +278,16 @@ void buttonsThread(void *, wait_result_t) {
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
+            }
+            if (gStallExit && (newlyPressed & kReportVolumeDown)) {
+                // VolDown held 7 s = hand the device back to fastboot (7 s stays under the PMIC's RESIN force-off ~10 s).
+                // Live level reads keep other buttons' edges latched instead of losing them.
+                for (;;) {
+                    IOSleep(250);
+                    const uint64_t held = nowNs() - now;
+                    if (!(pressed() & kReportVolumeDown)) break;
+                    if (held >= 7000000000ULL) requestBootloader("vol-down held 7s");
+                }
             }
             last = mask;
             native_buttons_stats[3] = (int32_t)mask;
@@ -311,4 +351,9 @@ extern "C" void fuxi_buttons_probe(void) {
     thread_t thread = nullptr;
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(7, -12);
+}
+
+// BootProcessProbe's stall snapshot calls this: the same path as the held-VolDown gesture. It never returns when it works.
+extern "C" void fuxi_stall_exit_request(const char *why) {
+    if (gStallExit) requestBootloader(why);
 }

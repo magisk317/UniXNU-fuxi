@@ -32,6 +32,7 @@ extern task_t proc_task(proc_t);
 extern void proc_name(int pid, char *buf, int size);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 extern uint64_t recount_thread_time_mach(struct thread *thread);
+extern void fuxi_stall_exit_request(const char *why);  // FuxiButtonProbe.cpp, stall-exit=1
 
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
@@ -42,6 +43,9 @@ extern uint64_t recount_thread_time_mach(struct thread *thread);
 #define FUXI_WATCHED 8
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
+
+static unsigned g_stuck_snaps;  // stall-exit=1: consecutive snapshots that saw a stalled boot
+static unsigned g_plateau_snaps;  // stall-exit leg 2: consecutive snapshots where SpringBoard was not on post
 
 static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"SpringBoard",
@@ -462,6 +466,42 @@ fuxi_stall_diag_tick(unsigned sec)
 
 	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
 	    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
+
+	/* stall-exit=1: a boot this stuck never recovers (a healthy boot runs ~100 procs by t=35s), so after twelve
+	 * stuck snapshots hand the device back to fastboot: FuxiButtonProbe writes the PMIC reboot-reason cell and
+	 * PSCI-resets. The 60 s floor and ten-proc ceiling keep a slow-but-live boot out of the trigger. */
+	if (sec >= 60 && gSnap.procs_seen < 10) {
+		if (++g_stuck_snaps == 12) {
+			printf("[fuxi-stall-exit] procs=%u stuck for %u snapshots at t=%us\n", gSnap.procs_seen, g_stuck_snaps, sec);
+			fuxi_stall_exit_request("launchd stall");
+		}
+	} else {
+		g_stuck_snaps = 0;
+	}
+
+	/* Stall-exit leg 2: SpringBoard not on post. The launchd rule above is blind
+	 * to a boot whose process tree fully grew but whose UI relay died at the Apple
+	 * logo (50w/50y/50wt: procs>=280, auto-leg never armed). Plain absence is not
+	 * the signal either: a logo-hang SpringBoard stays spawned-but-frozen, so the
+	 * trap-v2 absence criterion (archive/fuxi-trapv2-20261223) never fired on its
+	 * positive control. On post means grown: footprint >= 32 MB and >= 16 threads.
+	 * Measured 12-23 QUD pairs: the hung SB sits at 10 MB / 7 threads for ten
+	 * minutes, the desktop SB settles at ~100 MB / 22-31 threads with dcpu bursts
+	 * (six idle-but-live dcpu=0 snapshots on desktop, so cpu delta is NOT used).
+	 * Floor 300 s plus twelve ~30 s snapshots hands back near t+660 s, far outside
+	 * a slow-but-live boot (healthy RAM boots reach desktop around 180 s). */
+	const struct fuxi_watch_row *sb = &gSnap.watched[0];
+	int sb_on_post = sb->present && sb->fp_bytes >= (32ull << 20); /* trap-v4: fp-only. 51c: 37 min screen-off deep idle held fp=101MB flat with thr at floor 19 vs the old 16 threshold - thread margin thin, resident memory huge */
+	if (sec >= 300 && !sb_on_post) {
+		if (++g_plateau_snaps == 12) {
+			printf("[fuxi-stall-exit] SpringBoard not on post for %u snapshots at t=%us (present=%d fp=%lluMB thr=%u procs=%u)\n",
+			    g_plateau_snaps, sec, sb->present, (unsigned long long)(sb->fp_bytes >> 20),
+			    sb->threads, gSnap.procs_seen);
+			fuxi_stall_exit_request("boot plateau");
+		}
+	} else {
+		g_plateau_snaps = 0;
+	}
 
 	/* Top 5 active CPU threads over the last interval (skipped on baseline gen==1) */
 	if (gSnap.gen > 1) {
