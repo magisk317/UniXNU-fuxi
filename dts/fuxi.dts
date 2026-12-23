@@ -30,6 +30,18 @@
         status = "okay";
     };
 
+    // Export /arm-io/filesystems with a nonzero e-apfs property before launchd evaluates
+    // com.apple.spaceattributiond's _LimitLoadToDeviceTree = filesystems:e-apfs gate (node:property
+    // syntax; the ADT RPC looks nodes up by name, so like the wlan gate it resolves under /arm-io).
+    // devicetree.py hardware_properties copies e-apfs from the U32 whitelist; the node carries no
+    // reg so it contributes no address window. Without it spaceattributiond never spawns and the
+    // Settings app-storage panel plus MobileAsset space accounting fail with XPC error 3 / 4099.
+    filesystems {
+        status = "okay";
+        unixnu,adt-name = "filesystems";
+        e-apfs = <1>;
+    };
+
     memory@80000000 {
         device_type = "memory";
         // Single contiguous XNU handoff window (verified 8 GiB slice 0x8c0004000..0xac0004000
