@@ -123,6 +123,8 @@ struct fuxi_watch_row {
 	uint64_t prt_recv;       // PAC-stripped ip_receiver (0 = no receiver)
 	unsigned prt_srights;    // send rights resident on the port
 	unsigned prt_sorights;   // send-once rights
+	unsigned prt_msgcnt;     // imq_msgcount: messages queued on this port
+	uint64_t prt_kmsg;       // imq_messages.head: first queued entry (&kmsg->ikmsg_circle); 0 = empty
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -344,6 +346,8 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_recv = 0;
 		wr->prt_srights = 0;
 		wr->prt_sorights = 0;
+		wr->prt_msgcnt = 0;
+		wr->prt_kmsg = 0;
 		wr->prt_made = -1;
 	} else {
 		wr = NULL;
@@ -466,6 +470,8 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_recv = 0;
 		wr->prt_srights = 0;
 		wr->prt_sorights = 0;
+		wr->prt_msgcnt = 0;
+		wr->prt_kmsg = 0;
 		wr->prt_made = -1;
 	}
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
@@ -483,6 +489,8 @@ scan_proc(proc_t p, void *arg)
 			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
 			wr->prt_srights = (unsigned)port->ip_srights;
 			wr->prt_sorights = (unsigned)port->ip_sorights;
+			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
+			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
 #if MACH_ASSERT
 			wr->prt_made = (int)port->ip_made_pid;
 #endif
@@ -690,10 +698,11 @@ fuxi_stall_diag_tick(unsigned sec)
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
 				if (w->prt_tried) {
-					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u made=%d xr=%d\n",
+					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d\n",
 					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
 					    w->prt_ko, w->prt_recv, w->prt_srights, w->prt_sorights,
 
+					                        w->prt_msgcnt, w->prt_kmsg,
 					                        w->prt_made, w->main_xr);
 				}
 			}
