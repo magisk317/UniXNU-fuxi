@@ -13,9 +13,15 @@
 #include <kern/thread.h>
 #include <sys/proc.h>
 #include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
+#include <string.h>
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include <QcomUsbScreenshot.h>
+extern "C" {
+#include <QcomXnuUsbDebug.h>
+}
+extern "C" unsigned int fuxi_qud_verdict[8];
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -756,7 +762,235 @@ static void fuxiDpuDiagThread(void *, wait_result_t) {
     thread_terminate(current_thread());
 }
 
+// Boot HUD (condensed from the gpu-hud=1 overlay removed in 3bd7215): draws directly onto the
+// mapped GOP framebuffer, the one channel proven visible pre-transfer on this panel. Used to
+// tell "diag thread dead", "text console renders elsewhere", and "buffer not scanned" apart.
+// Compact 5x7 ASCII glyph table (columns, LSB = top row) for ASCII 0x20..0x5F (lowercase folds to upper).
+static const uint8_t kHudFont5x7[64][5] = {
+    {0x00,0x00,0x00,0x00,0x00}, // ' '
+    {0x00,0x00,0x5f,0x00,0x00}, // '!'
+    {0x00,0x07,0x00,0x07,0x00}, // '"'
+    {0x14,0x7f,0x14,0x7f,0x14}, // '#'
+    {0x24,0x2a,0x7f,0x2a,0x12}, // '$'
+    {0x23,0x13,0x08,0x64,0x62}, // '%'
+    {0x36,0x49,0x55,0x22,0x50}, // '&'
+    {0x00,0x05,0x03,0x00,0x00}, // '''
+    {0x00,0x1c,0x22,0x41,0x00}, // '('
+    {0x00,0x41,0x22,0x1c,0x00}, // ')'
+    {0x14,0x08,0x3e,0x08,0x14}, // '*'
+    {0x08,0x08,0x3e,0x08,0x08}, // '+'
+    {0x00,0x50,0x30,0x00,0x00}, // ','
+    {0x08,0x08,0x08,0x08,0x08}, // '-'
+    {0x00,0x60,0x60,0x00,0x00}, // '.'
+    {0x20,0x10,0x08,0x04,0x02}, // '/'
+    {0x3e,0x51,0x49,0x45,0x3e}, // '0'
+    {0x00,0x42,0x7f,0x40,0x00}, // '1'
+    {0x42,0x61,0x51,0x49,0x46}, // '2'
+    {0x21,0x41,0x45,0x4b,0x31}, // '3'
+    {0x18,0x14,0x12,0x7f,0x10}, // '4'
+    {0x27,0x45,0x45,0x45,0x39}, // '5'
+    {0x3c,0x4a,0x49,0x49,0x30}, // '6'
+    {0x01,0x71,0x09,0x05,0x03}, // '7'
+    {0x36,0x49,0x49,0x49,0x36}, // '8'
+    {0x06,0x49,0x49,0x29,0x1e}, // '9'
+    {0x00,0x36,0x36,0x00,0x00}, // ':'
+    {0x00,0x56,0x36,0x00,0x00}, // ';'
+    {0x08,0x14,0x22,0x41,0x00}, // '<'
+    {0x14,0x14,0x14,0x14,0x14}, // '='
+    {0x00,0x41,0x22,0x14,0x08}, // '>'
+    {0x02,0x01,0x51,0x09,0x06}, // '?'
+    {0x32,0x49,0x79,0x41,0x3e}, // '@'
+    {0x7e,0x11,0x11,0x11,0x7e}, // 'A'
+    {0x7f,0x49,0x49,0x49,0x36}, // 'B'
+    {0x3e,0x41,0x41,0x41,0x22}, // 'C'
+    {0x7f,0x41,0x41,0x22,0x1c}, // 'D'
+    {0x7f,0x49,0x49,0x49,0x41}, // 'E'
+    {0x7f,0x09,0x09,0x09,0x01}, // 'F'
+    {0x3e,0x41,0x49,0x49,0x7a}, // 'G'
+    {0x7f,0x08,0x08,0x08,0x7f}, // 'H'
+    {0x00,0x41,0x7f,0x41,0x00}, // 'I'
+    {0x20,0x40,0x41,0x3f,0x01}, // 'J'
+    {0x7f,0x08,0x14,0x22,0x41}, // 'K'
+    {0x7f,0x40,0x40,0x40,0x40}, // 'L'
+    {0x7f,0x02,0x0c,0x02,0x7f}, // 'M'
+    {0x7f,0x04,0x08,0x10,0x7f}, // 'N'
+    {0x3e,0x41,0x41,0x41,0x3e}, // 'O'
+    {0x7f,0x09,0x09,0x09,0x06}, // 'P'
+    {0x3e,0x41,0x51,0x21,0x5e}, // 'Q'
+    {0x7f,0x09,0x19,0x29,0x46}, // 'R'
+    {0x46,0x49,0x49,0x49,0x31}, // 'S'
+    {0x01,0x01,0x7f,0x01,0x01}, // 'T'
+    {0x3f,0x40,0x40,0x40,0x3f}, // 'U'
+    {0x1f,0x20,0x40,0x20,0x1f}, // 'V'
+    {0x3f,0x40,0x38,0x40,0x3f}, // 'W'
+    {0x63,0x14,0x08,0x14,0x63}, // 'X'
+    {0x07,0x08,0x70,0x08,0x07}, // 'Y'
+    {0x61,0x51,0x49,0x45,0x43}, // 'Z'
+    {0x00,0x7f,0x41,0x41,0x00}, // '['
+    {0x02,0x04,0x08,0x10,0x20}, // '\'
+    {0x00,0x41,0x41,0x7f,0x00}, // ']'
+    {0x04,0x02,0x01,0x02,0x04}, // '^'
+    {0x40,0x40,0x40,0x40,0x40}, // '_'
+};
+
+static void fuxiHudPutLine(uint8_t *fb, uint64_t fbBytes, uint32_t width, uint32_t height, uint32_t rowBytes,
+                           uint32_t y0, const char *text, uint32_t fg, uint32_t bg) {
+    const uint32_t scale = 2;
+    const uint32_t bandH = 8 * scale;
+    if (y0 + bandH > height) return;
+    for (uint32_t dy = 0; dy < bandH; ++dy) {
+        const uint64_t off = (uint64_t)(y0 + dy) * rowBytes;
+        if (off + (uint64_t)width * 4 > fbBytes) return;
+        uint32_t *dst = reinterpret_cast<uint32_t *>(fb + off);
+        for (uint32_t x = 0; x < width; ++x) dst[x] = bg;
+    }
+    uint32_t x0 = 12;
+    for (unsigned idx = 0; text[idx] && x0 + 6 * scale <= width; ++idx, x0 += 6 * scale) {
+        unsigned char c = static_cast<unsigned char>(text[idx]);
+        if (c >= 'a' && c <= 'z') c = static_cast<unsigned char>(c - 'a' + 'A');
+        if (c < 0x20 || c > 0x5f) c = '?';
+        const uint8_t *glyph = kHudFont5x7[c - 0x20];
+        for (uint32_t col = 0; col < 5; ++col) {
+            const uint8_t bits = glyph[col];
+            for (uint32_t row = 0; row < 7; ++row) {
+                if (!((bits >> row) & 1)) continue;
+                for (uint32_t sy = 0; sy < scale; ++sy) {
+                    const uint64_t off = (uint64_t)(y0 + row * scale + sy) * rowBytes + (uint64_t)(x0 + col * scale) * 4;
+                    if (off + scale * 4 > fbBytes) continue;
+                    uint32_t *dst = reinterpret_cast<uint32_t *>(fb + off);
+                    for (uint32_t sx = 0; sx < scale; ++sx) dst[sx] = fg;
+                }
+            }
+        }
+    }
+}
+
+// ---- Screen console -------------------------------------------------------------
+// The console stream is teed into fuxi_console_tap_*() from the three USB-tee seams in
+// patches/xnu/fuxi-qcom-usb-debug.patch (batch console_write, kprintf qcom_usb_tee,
+// console_write_unbuffered) plus both consdebug_putc variants in printf.c. Bytes land in a
+// lock-free ring; fuxiDisplayDiagThread scrolls them straight onto the live GOP scanout
+// buffer. The PE video-console text sink is unused on purpose: its base still points at the
+// ABL splash region, not at the buffer the DPU scans (proven by the boot-hud run where only
+// direct framebuffer writes were visible). PE_kputc itself is SECURITY_READ_ONLY_LATE and
+// cannot be swapped at runtime.
+// The ring, head and tap bodies live in osfmk/kern/printf.c (patched kernel core) so the
+// RELEASE fileset reference link resolves them; the probe is a read-only consumer.
+extern "C" char fuxi_tap_ring[8192];
+extern "C" volatile int fuxi_tap_head;
+
+#define FUXI_ROWS 128
+#define FUXI_COLS 96
+static char fuxi_rows[FUXI_ROWS * (FUXI_COLS + 1)];
+static unsigned fuxi_row_count;
+static char fuxi_partial[FUXI_COLS + 1];
+static unsigned fuxi_partial_len;
+static unsigned fuxi_tap_used;
+
+static void fuxiConsolePushLine(const char *line) {
+    if (fuxi_row_count == FUXI_ROWS) {
+        memmove(&fuxi_rows[0], &fuxi_rows[FUXI_COLS + 1], (FUXI_ROWS - 1) * (FUXI_COLS + 1));
+        fuxi_row_count = FUXI_ROWS - 1;
+    }
+    strlcpy(&fuxi_rows[fuxi_row_count * (FUXI_COLS + 1)], line, FUXI_COLS + 1);
+    fuxi_row_count++;
+}
+
+static void fuxiConsoleConsume(void) {
+    unsigned head = (unsigned)fuxi_tap_head;
+    if (head - fuxi_tap_used > 8192 - 16) fuxi_tap_used = head - (8192 - 16);
+    while (fuxi_tap_used != head) {
+        char c = fuxi_tap_ring[fuxi_tap_used % 8192];
+        fuxi_tap_used++;
+        if (c == '\n' || c == '\r') {
+            if (fuxi_partial_len != 0) {
+                fuxi_partial[fuxi_partial_len] = 0;
+                fuxiConsolePushLine(fuxi_partial);
+                fuxi_partial_len = 0;
+            }
+        } else if ((unsigned char)c >= 32) {
+            if (fuxi_partial_len < FUXI_COLS) fuxi_partial[fuxi_partial_len++] = c;
+        }
+    }
+    fuxi_partial[fuxi_partial_len] = 0;
+}
+
 static void fuxiDisplayDiagThread(void *, wait_result_t) {
+    // Screen console loop: scroll the tee'd console stream onto the live GOP buffer at 10 Hz
+    // until userspace takes the display (first transfer) or ~130 s elapse. backboardd's Apple
+    // logo overwrites it naturally. screen-log=0 hides console rows, hud=0 hides the status row.
+    unsigned screen_log = 1;
+    PE_parse_boot_argn("screen-log", &screen_log, sizeof(screen_log));
+    unsigned hud = 1;
+    PE_parse_boot_argn("hud", &hud, sizeof(hud));
+    // NOTE: the QUD row below reads through qcom_usb_debug_get_status(), which only fills
+    // its struct while its internal lock is held on the master CPU; this renderer is not
+    // pinned, so that row is best-effort. The authoritative verdict line is the kernel
+    // worker's "QCOM USB WORKER ..." console print.
+    printf("fuxi-screen: console renderer thread up\n");
+    // After the display handover keep running (single QUD status row at the top) until the
+    // full 1300 ticks: qcom_usb_debug_init runs in late bsd_init, i.e. after the logo, so the
+    // status only becomes meaningful once userspace already owns the screen.
+    for (unsigned tick = 0; tick < 1300; ++tick) {
+        const uint64_t va = native_legacy_gop_virtual;
+        const uint64_t bytes = native_legacy_gop_bytes;
+        const uint32_t w = native_legacy_gop_width, h = native_legacy_gop_height;
+        uint32_t rb = w * 4;
+        PE_Video hv = {};
+        if (!PE_current_console(&hv) && hv.v_rowBytes >= rb && hv.v_rowBytes <= 65536) rb = (uint32_t)hv.v_rowBytes;
+        if (va && bytes && w >= 320 && h >= 400 && rb >= w * 4) {
+            uint8_t *fb = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(va));
+            char line[FUXI_COLS + 1];
+            unsigned y = 8;
+            if (native_legacy_transfer_calls != 0) {
+                // Display already owned by userspace: authoritative QUD verdict stored by
+                // the bsd_init worker (race-free), then the live best-effort status row.
+                if (fuxi_qud_verdict[7] == 0xA5A5u) {
+                    snprintf(line, sizeof(line), "QUD-V p=%u e=%u qc=%u dom=%u st=%u dm=%u t6=%x",
+                             fuxi_qud_verdict[0], fuxi_qud_verdict[1], fuxi_qud_verdict[2],
+                             fuxi_qud_verdict[3], fuxi_qud_verdict[4], fuxi_qud_verdict[5],
+                             fuxi_qud_verdict[6]);
+                } else {
+                    snprintf(line, sizeof(line), "QUD-V pending (worker verdict not stored yet)");
+                }
+                fuxiHudPutLine(fb, bytes, w, h, rb, 8, line, 0xFF00E0E0u, 0xFF102030u);
+                struct qcom_usb_debug_status qud = {};
+                qcom_usb_debug_get_status(&qud);
+                snprintf(line, sizeof(line), "QUD-S phase=%u err=%u qc=%u dom=%u st=%u dm=%u",
+                         qud.phase, qud.error, qud.qcom_result, qud.domain_result,
+                         qud.domain_stage, qud.dma_mode);
+                fuxiHudPutLine(fb, bytes, w, h, rb, 24, line, 0xFF80C0FFu, 0xFF102030u);
+                __asm__ volatile("dsb sy" ::: "memory");
+                IOSleep(100);
+                continue;
+            }
+            if (hud != 0) {
+                snprintf(line, sizeof(line), "FUXI-CONSOLE T=%us TAPS=%u XFER=%u GOP %ux%u RB=%u",
+                         tick / 10, (unsigned)fuxi_tap_head, (unsigned)native_legacy_transfer_calls, w, h, rb);
+                fuxiHudPutLine(fb, bytes, w, h, rb, y, line, 0xFFFFFF00u, 0xFF102030u);
+                y += 16;
+                struct qcom_usb_debug_status qud = {};
+                qcom_usb_debug_get_status(&qud);
+                snprintf(line, sizeof(line), "QUD phase=%u err=%u qc=%u dom=%u st=%u dm=%u",
+                         qud.phase, qud.error, qud.qcom_result, qud.domain_result,
+                         qud.domain_stage, qud.dma_mode);
+                fuxiHudPutLine(fb, bytes, w, h, rb, y, line, 0xFF00E0E0u, 0xFF102030u);
+                y += 16;
+            }
+            if (screen_log != 0) {
+                fuxiConsoleConsume();
+                unsigned row = 0;
+                while (row < fuxi_row_count && y + row * 16 + 16 <= h) {
+                    fuxiHudPutLine(fb, bytes, w, h, rb, y + row * 16, &fuxi_rows[row * (FUXI_COLS + 1)], 0xFFE8E8E8u, 0xFF0A0F18u);
+                    ++row;
+                }
+                if (fuxi_partial_len != 0 && y + row * 16 + 16 <= h)
+                    fuxiHudPutLine(fb, bytes, w, h, rb, y + row * 16, fuxi_partial, 0xFFE8E8E8u, 0xFF0A0F18u);
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        IOSleep(100);
+    }
     // Only switch to text console if zero frames have transferred after 45 s (and repeat once at 75 s).
     IOSleep(45000);
     for (unsigned round = 0; round < 2; ++round) {

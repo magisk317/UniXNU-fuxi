@@ -1,0 +1,32 @@
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -927,6 +927,28 @@ vprintf(const char *fmt, va_list ap)
+ #endif
+ extern void fuxi_console_tap_char(char);
+ extern void fuxi_console_tap_write(const char *, unsigned long);
++/* The fuxi screen console sink lives in kernel core unconditionally so the RELEASE
++ * fileset reference link resolves it even though the console_write and qcom_usb_tee
++ * tees are QUD-guarded; the printf.c tap calls sit outside their guards. The display
++ * probe only reads fuxi_tap_ring/fuxi_tap_head.
++ */
++char fuxi_tap_ring[8192];
++volatile int fuxi_tap_head;
++unsigned int fuxi_qud_verdict[8];
++void
++fuxi_console_tap_char(char c)
++{
++	int h = __atomic_add_fetch(&fuxi_tap_head, 1, __ATOMIC_RELAXED);
++	fuxi_tap_ring[(unsigned)h & 8191] = c;
++}
++
++void
++fuxi_console_tap_write(const char *s, unsigned long n)
++{
++	for (unsigned long i = 0; i < n; i++) {
++		fuxi_console_tap_char(s[i]);
++	}
++}
+ 
+ void
+ consdebug_putc(char c)

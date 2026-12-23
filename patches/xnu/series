@@ -9,6 +9,7 @@ fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
 fuxi-adreno-sandbox.patch
 fuxi-qcom-usb-debug.patch
+fuxi-screen-console.patch
 fuxi-cpu-idle.patch
 fuxi-staged-apps-union.patch
 fuxi-8gib-bootstrap-tables.patch
