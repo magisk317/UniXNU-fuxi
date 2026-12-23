@@ -119,6 +119,10 @@ struct fuxi_watch_row {
 	unsigned prt_otype;      // io_type (IKOT_*) of the register-dp port
 	uint64_t prt_ko;         // PAC-stripped ip_kobject of that port
 	int prt_made;            // ip_made_pid (MACH_ASSERT kernels, else -1)
+	int prt_tried;           // stash ran this scan (the prt row gate)
+	uint64_t prt_recv;       // PAC-stripped ip_receiver (0 = no receiver)
+	unsigned prt_srights;    // send rights resident on the port
+	unsigned prt_sorights;   // send-once rights
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -334,8 +338,12 @@ scan_proc(proc_t p, void *arg)
 		wr->slide = slide;
 		wr->main_peer_pid = -1;
 		wr->msg_peer_pid = -1;
+		wr->prt_tried = 0;
 		wr->prt_otype = 0;
 		wr->prt_ko = 0;
+		wr->prt_recv = 0;
+		wr->prt_srights = 0;
+		wr->prt_sorights = 0;
 		wr->prt_made = -1;
 	} else {
 		wr = NULL;
@@ -451,6 +459,15 @@ scan_proc(proc_t p, void *arg)
 
 	task_unlock(task);
 
+	if (wr) {
+		wr->prt_tried = 0;
+		wr->prt_otype = 0;
+		wr->prt_ko = 0;
+		wr->prt_recv = 0;
+		wr->prt_srights = 0;
+		wr->prt_sorights = 0;
+		wr->prt_made = -1;
+	}
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
 		ipc_port_t port = IP_NULL;
 		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
@@ -463,9 +480,13 @@ scan_proc(proc_t p, void *arg)
 			}
 			wr->prt_otype = (unsigned)port->ip_object.io_type;
 			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
+			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
+			wr->prt_srights = (unsigned)port->ip_srights;
+			wr->prt_sorights = (unsigned)port->ip_sorights;
 #if MACH_ASSERT
 			wr->prt_made = (int)port->ip_made_pid;
 #endif
+			wr->prt_tried = 1;
 			ip_mq_unlock(port);
 		}
 	}
@@ -477,9 +498,6 @@ scan_proc(proc_t p, void *arg)
 		wr->msg_id = 0;
 		wr->msg_src = 0;
 		wr->msg_peer_pid = -1;
-		wr->prt_otype = 0;
-		wr->prt_ko = 0;
-		wr->prt_made = -1;
 	}
 	/* The message buffer is the record of a mach_msg wait; the registers
 	 * only hint. 64-bit mach_msg_header_t: bits@0 size@4 dest@8 src@16
@@ -671,10 +689,12 @@ fuxi_stall_diag_tick(unsigned sec)
 				    kWatchedProcs[i], w->pid, w->msg_rc, w->msg_bits,
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
-				if (w->prt_otype || w->prt_ko) {
-					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx made=%d\n",
+				if (w->prt_tried) {
+					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u made=%d xr=%d\n",
 					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
-					    w->prt_ko, w->prt_made);
+					    w->prt_ko, w->prt_recv, w->prt_srights, w->prt_sorights,
+
+					                        w->prt_made, w->main_xr);
 				}
 			}
 		}
