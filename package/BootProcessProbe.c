@@ -22,6 +22,11 @@
 #else
 #define FUXI_STRIP_PC(v) ((uint64_t)(v))
 #endif
+#if defined(__arm64e__)
+#define FUXI_STRIP_DATA(v) ((uint64_t)(uintptr_t)ptrauth_strip((void *)(uintptr_t)(v), ptrauth_key_asia))
+#else
+#define FUXI_STRIP_DATA(v) ((uint64_t)(uintptr_t)(v))
+#endif
 
 // Exact private BSD process ABI (do not mix BSD headers with Mach-private headers).
 struct proc;
@@ -111,6 +116,9 @@ struct fuxi_watch_row {
 	int msg_peer_pid;        // header-dest receiver (-1 unresolved, 0 kernel)
 	int main_xr;             // KERN_* of the register-x3 dest translate (0=ok)
 	int msg_rc;              // KERN_* of the header read (-2 = not attempted)
+	unsigned prt_otype;      // io_type (IKOT_*) of the register-dp port
+	uint64_t prt_ko;         // PAC-stripped ip_kobject of that port
+	int prt_made;            // ip_made_pid (MACH_ASSERT kernels, else -1)
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -326,6 +334,9 @@ scan_proc(proc_t p, void *arg)
 		wr->slide = slide;
 		wr->main_peer_pid = -1;
 		wr->msg_peer_pid = -1;
+		wr->prt_otype = 0;
+		wr->prt_ko = 0;
+		wr->prt_made = -1;
 	} else {
 		wr = NULL;
 	}
@@ -450,6 +461,11 @@ scan_proc(proc_t p, void *arg)
 			} else {
 				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
 			}
+			wr->prt_otype = (unsigned)port->ip_object.io_type;
+			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
+#if MACH_ASSERT
+			wr->prt_made = (int)port->ip_made_pid;
+#endif
 			ip_mq_unlock(port);
 		}
 	}
@@ -461,6 +477,9 @@ scan_proc(proc_t p, void *arg)
 		wr->msg_id = 0;
 		wr->msg_src = 0;
 		wr->msg_peer_pid = -1;
+		wr->prt_otype = 0;
+		wr->prt_ko = 0;
+		wr->prt_made = -1;
 	}
 	/* The message buffer is the record of a mach_msg wait; the registers
 	 * only hint. 64-bit mach_msg_header_t: bits@0 size@4 dest@8 src@16
@@ -652,6 +671,11 @@ fuxi_stall_diag_tick(unsigned sec)
 				    kWatchedProcs[i], w->pid, w->msg_rc, w->msg_bits,
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
+				if (w->prt_otype || w->prt_ko) {
+					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx made=%d\n",
+					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
+					    w->prt_ko, w->prt_made);
+				}
 			}
 		}
 		if (gSnap.gen > 1 && w->has_hot) {
