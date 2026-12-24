@@ -50,6 +50,14 @@ void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
 
+// fuxi(62): emit one witness line to BOTH the console (QUD face) and the rack SBU mirror.
+static void
+fuxi_emit(const char *line)
+{
+	printf("%s", line);
+	fuxi_sbu_log(line);
+}
+
 static unsigned g_stuck_snaps;  // stall-exit=1: consecutive snapshots that saw a stalled boot
 static unsigned g_plateau_snaps;  // stall-exit leg 2: consecutive snapshots where SpringBoard was not on post
 
@@ -279,6 +287,9 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 	vm_map_t map = task ? get_task_map_reference(task) : NULL;
 	if (map) {
 		char line[400];
+		char sb[64];
+		snprintf(sb, sizeof(sb), "[fsc] stk p=%d walk\n", pid);
+		fuxi_sbu_log(sb);
 		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
 		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
 			uint64_t frame[2] = {0, 0};
@@ -296,6 +307,8 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 			fp = frame[0];
 		}
 		printf("%s\n", line);
+		fuxi_sbu_log(line);
+		fuxi_sbu_log("\n");
 		vm_map_deallocate(map);
 	}
 	proc_rele(p);
@@ -312,7 +325,11 @@ scan_proc(proc_t p, void *arg)
 		return PROC_RETURNED;
 	}
 	++ctx->procs_seen;
-	printf("[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
+	{
+		char nb[48];
+		snprintf(nb, sizeof(nb), "[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
+		fuxi_emit(nb);
+	}
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
 	const int widx = watched_index(name);
@@ -472,7 +489,9 @@ scan_proc(proc_t p, void *arg)
 
 	task_unlock(task);
 	if (wr) {
-		printf("[fsc] p=%d collected\n", wr->pid);
+		char cb[48];
+		snprintf(cb, sizeof(cb), "[fsc] p=%d collected\n", wr->pid);
+		fuxi_emit(cb);
 	}
 
 	if (wr) {
@@ -490,7 +509,9 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_ksz = 0;
 	}
 	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
-		printf("[fsc] p=%d xlate 0x%x\n", wr->pid, wr->main_dest_port);
+		char xb[48];
+		snprintf(xb, sizeof(xb), "[fsc] p=%d xlate 0x%x\n", wr->pid, wr->main_dest_port);
+		fuxi_emit(xb);
 		ipc_port_t port = IP_NULL;
 		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
 		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
@@ -500,6 +521,7 @@ scan_proc(proc_t p, void *arg)
 			} else {
 				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
 			}
+			fuxi_sbu_log("[fsc] peer-ok\n");
 			wr->prt_otype = (unsigned)port->ip_object.io_type;
 			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
 			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
@@ -523,6 +545,7 @@ scan_proc(proc_t p, void *arg)
 			wr->prt_tried = 1;
 			ip_mq_unlock(port);
 			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
+			fuxi_sbu_log("[fsc] ports-ok\n");
 		}
 	}
 	if (wr) {
@@ -542,7 +565,9 @@ scan_proc(proc_t p, void *arg)
 	 */
 	if (wr && wr->has_main && wr->main_trap == -47 && space &&
 	    wr->main_msg && wr->main_msg < 0x8000000000ull) {
-		printf("[fsc] p=%d usrd\n", wr->pid);
+		char ub[48];
+		snprintf(ub, sizeof(ub), "[fsc] p=%d usrd\n", wr->pid);
+		fuxi_emit(ub);
 		struct {
 			uint32_t bits;
 			uint32_t size;
@@ -580,6 +605,7 @@ scan_proc(proc_t p, void *arg)
 				wr->msg_size = 0;
 			}
 			vm_map_deallocate(wmap);
+			fuxi_sbu_log("[fsc] usrd-ok\n");
 		}
 	}
 	if (space) {
@@ -606,7 +632,11 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 	memset(&gSnap, 0, sizeof(gSnap));
 	gSnap.gen = ++gSnapGen;
-	printf("[fsc] gen=%u iterate\n", gSnap.gen);
+	{
+		char ib[48];
+		snprintf(ib, sizeof(ib), "[fsc] gen=%u iterate\n", gSnap.gen);
+		fuxi_emit(ib);
+	}
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
 	{
@@ -674,23 +704,30 @@ fuxi_stall_diag_tick(unsigned sec)
 			if (ms < 50) {
 				break;
 			}
-			printf("[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx\n",
+			char tb[128];
+			snprintf(tb, sizeof(tb), "[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx\n",
 			    i + 1, r->name, r->pid, (unsigned long long)r->tid, (unsigned long long)ms,
 			    r->state, r->pri, (long long)r->trap, (unsigned long long)r->pc);
+			fuxi_emit(tb);
 		}
 	}
 
 	/* Top 5 memory processes */
-	printf("[fuxi-mem]");
-	for (unsigned i = 0; i < FUXI_TOP_MEM; ++i) {
-		const struct fuxi_mem_row *m = &gSnap.top_mem[i];
-		if (!m->fp_bytes) {
-			break;
+	{
+		char mb[256];
+		int mat = snprintf(mb, sizeof(mb), "[fuxi-mem]");
+		for (unsigned i = 0; i < FUXI_TOP_MEM; ++i) {
+			const struct fuxi_mem_row *m = &gSnap.top_mem[i];
+			if (!m->fp_bytes) {
+				break;
+			}
+			mat += snprintf(mb + mat, sizeof(mb) - (size_t)mat, " %s[%d]=%lluMB(%ut)",
+			    m->name, m->pid, (unsigned long long)(m->fp_bytes >> 20), m->threads);
 		}
-		printf(" %s[%d]=%lluMB(%ut)",
-		    m->name, m->pid, (unsigned long long)(m->fp_bytes >> 20), m->threads);
+		mat += snprintf(mb + mat, sizeof(mb) - (size_t)mat, "\n");
+		(void)mat;
+		fuxi_emit(mb);
 	}
-	printf("\n");
 
 	/* Watched UI processes: main thread + peer resolution + user stack + hot helper thread */
 	for (unsigned i = 0; i < FUXI_WATCHED; ++i) {
@@ -709,7 +746,8 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
-		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
+		char ul[400];
+		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
@@ -719,6 +757,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
+		fuxi_emit(ul);
 		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
 			char ln[80];
 
@@ -729,7 +768,9 @@ fuxi_stall_diag_tick(unsigned sec)
 		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
 		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.
 		if (w->fx[0]) {
-			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
+			char fb[96];
+			snprintf(fb, sizeof(fb), "[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
+			fuxi_emit(fb);
 		}
 		if (w->main_fp && w->main_trap == -47) {
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
@@ -744,30 +785,36 @@ fuxi_stall_diag_tick(unsigned sec)
 						strlcpy(mpeer, "?", sizeof(mpeer));
 					}
 				}
-				printf("[fuxi-ui]   %s[%d] rpc rc=%d bits=0x%x size=%u id=0x%x "
+				char rb[160];
+				snprintf(rb, sizeof(rb), "[fuxi-ui]   %s[%d] rpc rc=%d bits=0x%x size=%u id=0x%x "
 				    "dest=0x%x peer=%s[%d] src=0x%x\n",
 				    kWatchedProcs[i], w->pid, w->msg_rc, w->msg_bits,
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
+				fuxi_emit(rb);
 				if (w->prt_tried) {
-					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d kid=%lld kbits=0x%x ksz=%u\n",
+					char pb[256];
+					snprintf(pb, sizeof(pb), "[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d kid=%lld kbits=0x%x ksz=%u\n",
 					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
 					    w->prt_ko, w->prt_recv, w->prt_srights, w->prt_sorights,
 
 					                        w->prt_msgcnt, w->prt_kmsg,
 					                        w->prt_made, w->main_xr,
 					                        w->prt_kid, (unsigned)w->prt_kbits, w->prt_ksz);
+					fuxi_emit(pb);
 				}
 			}
 		}
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);
 			if (hot_ms >= 200) {
-				printf("[fuxi-ui]   %s[%d] hot tid=%llu st=0x%x pri=%d cpu=%llums trap=%lld pc=0x%llx lr=0x%llx\n",
+				char hb[160];
+				snprintf(hb, sizeof(hb), "[fuxi-ui]   %s[%d] hot tid=%llu st=0x%x pri=%d cpu=%llums trap=%lld pc=0x%llx lr=0x%llx\n",
 				    kWatchedProcs[i], w->pid, (unsigned long long)w->hot_tid,
 				    w->hot_state, w->hot_pri, (unsigned long long)hot_ms,
 				    (long long)w->hot_trap, (unsigned long long)w->hot_pc,
 				    (unsigned long long)w->hot_lr);
+				fuxi_emit(hb);
 				if (w->hot_fp && (i == 1 || w->hot_trap == 301)) {
 					fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->hot_fp);
 				}
@@ -776,10 +823,12 @@ fuxi_stall_diag_tick(unsigned sec)
 		if (i == 1 && w->blk_count && gSnap.watched[0].present &&
 		    gSnap.watched[0].main_trap == -47 && gSnap.watched[0].main_peer_pid == w->pid) {
 			for (unsigned bi = 0; bi < w->blk_count; ++bi) {
-				printf("[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
+				char bb[160];
+				snprintf(bb, sizeof(bb), "[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
 				    w->pid, bi, (unsigned long long)w->blk_tid[bi],
 				    w->blk_state[bi], w->blk_pri[bi], (long long)w->blk_trap[bi],
 				    (unsigned long long)w->blk_pc[bi], (unsigned long long)w->blk_lr[bi]);
+				fuxi_emit(bb);
 				if (w->blk_fp[bi]) {
 					fuxi_print_user_stack("backboardd-blk", w->pid, w->blk_fp[bi]);
 				}
