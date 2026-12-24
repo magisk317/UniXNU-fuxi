@@ -285,8 +285,11 @@ void buttonsThread(void *, wait_result_t) {
              * (0x80000), bit2 rails voted (verdict[2] != 0), bit3 a
              * module fail() recorded (verdict[1]). */
             unsigned code = 0;
-            if ((ladder & 0x10u) != 0) code |= 1u;
-            if ((ladder & 0x80000u) != 0) code |= 2u;
+            /* fuxi(73o): the old bits 0x10/0x80000 are proven-always-
+             * clear on cold (wasted); the digit now reads the vote's
+             * own health marks instead. */
+            if ((ladder & 0x1000000u) != 0) code |= 1u; /* vote reached */
+            if ((ladder & 0x6000000u) == 0x6000000u) code |= 2u; /* cmd-db magic + RSC id alive */
             if (fuxi_qud_verdict[2] != 0) code |= 4u; /* fuxi(73l): rails receipts */
             if (fuxi_qud_verdict[1] != 0) code |= 8u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no

@@ -573,6 +573,12 @@ static int fuxi_rails_vote(void) {
         {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};
     const uint8_t *db = (const uint8_t *)(uintptr_t)fuxi_cmdb_va;
     int ok = db != 0 && fuxi_rsc_va != 0;
+    /* fuxi(73o): entry + window-health marks (spare verdict[6] bits
+     * 24..26; the cold landing digit reads them). */
+    FUXI_STEP(0x1000000u);
+    if (ok && *(const volatile uint32_t *)(uintptr_t)fuxi_cmdb_va == QCOM_CMD_DB_MAGIC) FUXI_STEP(0x2000000u);
+    { const uint32_t fuxi_drv = fuxi_rsc_va ? *(const volatile uint32_t *)(uintptr_t)fuxi_rsc_va : 0u;
+      if (ok && fuxi_drv && fuxi_drv != 0xffffffffu) FUXI_STEP(0x4000000u); }
     for (unsigned i = 0; i < sizeof rails / sizeof rails[0] && ok; ++i) {
         QcomRpmhResource res;
         if (qcom_cmd_db_find(db, FUXI_CMDB_BYTES, rails[i].name, &res)) {ok = 0; break;}
