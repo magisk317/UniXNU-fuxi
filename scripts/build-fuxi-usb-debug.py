@@ -510,6 +510,10 @@ static void fuxi_cold_diag(void)
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gdscr-phy ", native.gcc_va, FUXI_GDSCR_PHY);
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gdscr-usb ", native.gcc_va, FUXI_GDSCR_USB30);
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG tcsr-118 ", fuxi_tcsr_va, 0x118u);
+    if (fuxi_rsc_va) fuxi_reg_line(buf, sizeof buf, "QUD-DIAG rsc-w0 ", fuxi_rsc_va, 0u);
+    else backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG rsc-unmapped", 0u));
+    if (fuxi_cmdb_va) fuxi_reg_line(buf, sizeof buf, "QUD-DIAG cmdb-w4 ", fuxi_cmdb_va, 4u);
+    else backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG cmdb-unmapped", 0u));
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gctl ", native.usb_va, 0xc110u);
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG pipe-8 ", native.usb_va, 0xf8808u);
     fuxi_reg_line(buf, sizeof buf, "QUD-DIAG hs-10 ", native.usb_va, 0xf8810u);
@@ -543,7 +547,7 @@ static int fuxi_rpmh_send(uint32_t addr, uint32_t value) {
     if (!rsc) return 0;
     if (!layout_ready) {
         const uint32_t drv_id = rsc[0];
-        if (!drv_id) return 0;
+        if (!drv_id) { fuxi_qud_verdict[2] |= 7u << 8; return 0; } /* fuxi(73s): latch DRV-ZERO - the last unobservable exit */
         layout = qcom_rsc_layout(drv_id);
         layout_ready = 1;
     }

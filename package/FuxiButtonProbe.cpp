@@ -296,7 +296,7 @@ void buttonsThread(void *, wait_result_t) {
              * (raw 5->4, 6->5), mapok in bit 3 (mark 0x8000000).
              * The fail bit retires: constant 1 on every pull-back. */
             const unsigned rcv = (fuxi_qud_verdict[2] >> 8) & 7u;
-            code |= (rcv <= 3u) ? rcv : (rcv == 5u ? 4u : 5u);
+            code |= (rcv <= 3u) ? rcv : (rcv == 5u ? 4u : (rcv == 6u ? 5u : 6u));
             if ((ladder & 0x8000000u) != 0) code |= 8u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
