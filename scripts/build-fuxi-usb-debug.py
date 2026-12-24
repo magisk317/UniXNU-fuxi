@@ -509,10 +509,13 @@ static void fuxi_cold_diag(void)
     barrier(0); v = fuxi_qud_verdict[6]; barrier(0);
     backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG ladder ", v));
 }
+/* fuxi(73g): 1 = GDSC domains really collapsed, run the clock section. */
+static int fuxi_cold_collapse;
 static int fuxi_usb_power_on(void)
 {
     if (!fuxi_tcsr_va) return 0;
     FUXI_STEP(0x10u);
+    if (fuxi_cold_collapse) {
     /* fuxi(73f): attempt the collapse-off write but do not let this
      * false gate (bit31 clear even on healthy boots) abort the ladder;
      * USB30 below stays fatal - the core glue lives in its domain. */
@@ -536,6 +539,13 @@ static int fuxi_usb_power_on(void)
     FUXI_STEP(0x2000u);
     if (!fuxi_branch(0x39028)) return 0;
     FUXI_STEP(0x4000u);
+    } else {
+        /* fuxi(73g): ABL left the domains alive - no GDSC writes and no
+         * BCR core-reset pulses on a possibly live core; mark the clock
+         * rungs (0x20..0x4000) done so the rung telemetry keeps its
+         * meaning, then run only the unconfigured tail. */
+        __atomic_fetch_or(&fuxi_qud_verdict[6], 0x7FE0u, __ATOMIC_RELEASE);
+    }
     fuxi_tcsr_rmw(0x118, 1u);
     fuxi_tcsr_rmw(0x108, 1u);
     delay_us(0, 100);
@@ -599,11 +609,17 @@ static int fuxi_usb_power_on(void)
         fuxi_qud_verdict[4] = *fuxi_gcc(FUXI_GDSCR_USB30);
         fuxi_qud_verdict[5] = fuxi_refclk;
         barrier(0);
-        /* fuxi(73f): t39 - the PHY GDSCR word never shows POWER_UP here,
-         * it was a false gate firing the ladder on every boot. The USB30
-         * GDSC (warm: 0xf822f800) is the real cold-shape discriminator. */
-        if (((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) == 0) {
-            fuxi_usb_power_on();
+        /* fuxi(73g): t40 - ABL cold reboots keep the GDSCs powered, so
+         * the GDSC word alone skipped the ladder and the cold PMIC
+         * repeater config never ran. The true cold shape is the eUSB2
+         * repeater being unconfigured; STATUS is SPMI-readable on every
+         * shape (t39 RAM: 0x80). fuxi_spmi_diag also maps the obs
+         * channel the repeater init will reuse. */
+        {
+            uint32_t rpt = fuxi_spmi_diag();
+            uint32_t gdsc_up = (*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u;
+            fuxi_cold_collapse = gdsc_up ? 0 : 1;
+            if (!gdsc_up || (rpt & 0x80u) == 0) fuxi_usb_power_on();
         }
     }
 '''
@@ -621,6 +637,7 @@ static int fuxi_usb_power_on(void)
             result == QusbClockOff) {
             FUXI_STEP(0x40000u);
             if (((__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE)) & 0x20000u) == 0) {
+                fuxi_cold_collapse = 1; /* power-domain refuse: real collapse */
                 fuxi_usb_power_on();
             }
             QUSB_RESULT fuxi_retry = QcomUsbInspectInherited(physical_read, 0, &inherited);

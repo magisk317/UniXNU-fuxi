@@ -239,9 +239,14 @@ void buttonsThread(void *, wait_result_t) {
     // for a held key: ladder bit 0x10 in verdict[6] says "cold shape",
     // bit 0x4 says the DWC3 host link came up. RAM boots and Android slot
     // A never set 0x10, so only the cold experiment shape triggers.
-    if (__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE) & 0x10u) {
+    /* fuxi(73g): t40 - the ladder can legitimately skip now, and an
+     * un armed pullback is exactly what left the bench blind. Every
+     * boot of this kernel arms the pullback: no QUD link within 120 s
+     * lands in fastboot (rung-timed). Healthy boots link in seconds,
+     * RAM and cold alike, so the normal path is untouched. */
+    {
         bool qudLinked = false;
-        for (unsigned i = 0; i < 90 && !qudLinked; ++i) {
+        for (unsigned i = 0; i < 120 && !qudLinked; ++i) {
             qudLinked = (__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE) & 0x4u) != 0;
             if (!qudLinked) IOSleep(1000);
         }
