@@ -179,6 +179,7 @@ def main() -> None:
         raise SystemExit(f'Expected {old_log_def!r} in {buf_hdr}')
     buf_hdr.write_text(buf_text.replace(old_log_def, '#define SOC_USB_LOG_BUFFER_BYTES (64u * 1024u)', 1))
 
+    (staged / 'kernel/QcomRpmh.h').write_text((DEVICE / 'package/QcomRpmh.h').read_text())
     shot_src = staged / 'kernel/QcomUsbScreenshot.c'
     shot_text = shot_src.read_text()
     old_pixels = 'static uint8_t pixels[QUD_SCREENSHOT_MAX_BYTES];'
@@ -226,6 +227,15 @@ extern unsigned int fuxi_qud_verdict[8];
 #define FUXI_BCR_QUSB2PHY 0x12000u
 static vm_offset_t fuxi_tcsr_va, fuxi_eusb2_va;
 static vm_offset_t fuxi_spmi_core_va, fuxi_spmi_cnfg_va;
+/* fuxi(73i): the AOP command database is a 128 KB RAM blob ABL parks at
+ * 0x81c60000; the application processor's RSC DRV 0 sits at 0x17a20000.
+ * TCS 2 is upstream's USB slot (QcomDwc3 powerRails kOwnedTcs). */
+#define FUXI_RSC_BASE 0x17a20000ULL
+#define FUXI_CMDB_BASE 0x81c60000ULL
+#define FUXI_CMDB_BYTES 0x20000u
+#define FUXI_RPMH_TCS 2u
+#define FUXI_RPMH_TCS_BASE 0xd00u
+static vm_offset_t fuxi_rsc_va, fuxi_cmdb_va;
 static volatile uint32_t *fuxi_spmi_obs, *fuxi_spmi_chn;
 /* Boot-freeze telemetry: the QUD-V box keeps redrawing verdict[6] for
  * 130s, so if a register access dies the ladder freezes at the last
@@ -511,10 +521,90 @@ static void fuxi_cold_diag(void)
 }
 /* fuxi(73g): 1 = GDSC domains really collapsed, run the clock section. */
 static int fuxi_cold_collapse;
+
+/* The module's copy of the library lives under private names (the kernel
+ * already exports the bare names via libFuxiTouchHid.a); see
+ * package/QcomRpmhUsb.c for the matching compile-side defines. */
+#define qcom_cmd_db_find          fuxi_usb_qcom_cmd_db_find
+#define qcom_rpmh_level_index     fuxi_usb_qcom_rpmh_level_index
+#define qcom_rpmh_active_request  fuxi_usb_qcom_rpmh_active_request
+#define qcom_rpmh_finish          fuxi_usb_qcom_rpmh_finish
+#define qcom_rsc_layout           fuxi_usb_qcom_rsc_layout
+#include "QcomRpmh.h"
+
+/* One RPMh active-only request on our TCS: build with the host-tested
+ * library, apply, poll the TCS done bit (no IOSleep on the allow-list),
+ * then return the slot to idle. Provenance: the upstream powerRails send
+ * lambda plus CpuFreqProbe's rpmhSend wait pattern. */
+static int fuxi_rpmh_send(uint32_t addr, uint32_t value) {
+    volatile uint32_t *rsc = (volatile uint32_t *)(uintptr_t)fuxi_rsc_va;
+    static QcomRscLayout layout;
+    static int layout_ready;
+    if (!rsc) return 0;
+    if (!layout_ready) {
+        const uint32_t drv_id = rsc[0];
+        if (!drv_id) return 0;
+        layout = qcom_rsc_layout(drv_id);
+        layout_ready = 1;
+    }
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&layout, FUXI_RPMH_TCS, &addr, &value, 1, writes, 16);
+    if (!n) return 0;
+    for (unsigned i = 0; i < n; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
+    unsigned done = 0;
+    for (unsigned i = 0; i < 200000u && !done; ++i) {
+        barrier(0);
+        if ((rsc[(FUXI_RPMH_TCS_BASE + layout.irq_status) / 4u] >> FUXI_RPMH_TCS) & 1u) done = 1;
+    }
+    const unsigned m = qcom_rpmh_finish(&layout, FUXI_RPMH_TCS, writes, 16);
+    for (unsigned i = 0; i < m; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
+    return (int)done;
+}
+
+/* The upstream powerRails() sequence (refer/QcomDwc3/QcomDwc3.cpp): the
+ * five rails with aux=7 enable then voltage then ctrl-on, xo.lvl=3, and
+ * the SN2 bus vote computed from its levels table. */
+static int fuxi_rails_vote(void) {
+    static const struct {const char *name; uint32_t mv;} rails[] = {
+        {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};
+    const uint8_t *db = (const uint8_t *)(uintptr_t)fuxi_cmdb_va;
+    int ok = db != 0 && fuxi_rsc_va != 0;
+    for (unsigned i = 0; i < sizeof rails / sizeof rails[0] && ok; ++i) {
+        QcomRpmhResource res;
+        if (qcom_cmd_db_find(db, FUXI_CMDB_BYTES, rails[i].name, &res)) {ok = 0; break;}
+        if (!fuxi_rpmh_send(res.address + 8, 7) || !fuxi_rpmh_send(res.address, rails[i].mv) ||
+            !fuxi_rpmh_send(res.address + 4, 1)) {ok = 0; break;}
+        fuxi_qud_verdict[2] |= 1u << i;
+    }
+    QcomRpmhResource res;
+    if (ok) {
+        if (!qcom_cmd_db_find(db, FUXI_CMDB_BYTES, "xo.lvl", &res) && fuxi_rpmh_send(res.address, 3))
+            fuxi_qud_verdict[2] |= 1u << 5;
+        else ok = 0;
+    }
+    if (ok) {
+        if (!qcom_cmd_db_find(db, FUXI_CMDB_BYTES, "SN2", &res)) {
+            uint32_t vote = 0x400;
+            if (res.level_count >= 3 && (res.levels[0] | (uint32_t)res.levels[1] << 16) && res.levels[2]) {
+                const uint64_t unit = res.levels[0] | (uint32_t)res.levels[1] << 16;
+                const uint64_t x = (((2500000ull * res.levels[2] + 15) / 16) * 1000 + unit - 1) / unit;
+                vote = x < 1 ? 1u : x > 0x3fff ? 0x3fffu : (uint32_t)x;
+            }
+            if (fuxi_rpmh_send(res.address, 1u << 30 | 1u << 29 | vote << 14 | vote)) fuxi_qud_verdict[2] |= 1u << 6;
+            else ok = 0;
+        } else ok = 0;
+    }
+    return ok;
+}
+
 static int fuxi_usb_power_on(void)
 {
     if (!fuxi_tcsr_va) return 0;
     FUXI_STEP(0x10u);
+    /* fuxi(73i): vote the rails before touching a power domain; a
+     * refusal raises spare bit 21 (outside the rung decode) but the
+     * ladder keeps climbing so the rest still gets its turn. */
+    if (!fuxi_rails_vote()) FUXI_STEP(0x200000u);
     if (fuxi_cold_collapse) {
     /* fuxi(73f): attempt the collapse-off write but do not let this
      * false gate (bit31 clear even on healthy boots) abort the ladder;
@@ -597,6 +687,8 @@ static int fuxi_usb_power_on(void)
     fuxi_eusb2_va = ml_io_map((vm_offset_t)FUXI_EUSB2_BASE, 0x200u);
     fuxi_spmi_core_va = ml_io_map((vm_offset_t)FUXI_SPMI_CORE, 0x3000u);
     fuxi_spmi_cnfg_va = ml_io_map((vm_offset_t)FUXI_SPMI_CNFG, 0x2000u);
+    fuxi_rsc_va = ml_io_map((vm_offset_t)FUXI_RSC_BASE, 0x10000u);
+    fuxi_cmdb_va = ml_io_map((vm_offset_t)FUXI_CMDB_BASE, FUXI_CMDB_BYTES);
     if (fuxi_tcsr_va) {
         uint32_t fuxi_refclk = fuxi_tcsr_read(0x118);
         FUXI_STEP(0x1u);
@@ -690,6 +782,7 @@ static int fuxi_usb_power_on(void)
 
     units = [(staged / u, Path(u).stem) for u in UPSTREAM_UNITS]
     units.append((GLUE_SOURCE, GLUE_SOURCE.stem))
+    units.append((DEVICE / 'package/QcomRpmhUsb.c', 'QcomRpmhUsb'))
     objects: list[str] = []
     source_hashes = {
         str(p.relative_to(USB_ROOT)): sha256_file(p)
@@ -697,6 +790,9 @@ static int fuxi_usb_power_on(void)
         if p.is_file() and p.suffix in ('.c', '.h')
     }
     source_hashes['package/BootUsbDebugGlue.c'] = sha256_file(GLUE_SOURCE)
+    source_hashes['package/QcomRpmhUsb.c'] = sha256_file(DEVICE / 'package/QcomRpmhUsb.c')
+    source_hashes['package/QcomRpmh.c'] = sha256_file(DEVICE / 'package/QcomRpmh.c')
+    source_hashes['package/QcomRpmh.h'] = sha256_file(DEVICE / 'package/QcomRpmh.h')
     source_hashes['scripts/build-fuxi-usb-debug.py'] = sha256_file(Path(__file__).resolve())
 
     for src, stem in units:
