@@ -513,7 +513,10 @@ static int fuxi_usb_power_on(void)
 {
     if (!fuxi_tcsr_va) return 0;
     FUXI_STEP(0x10u);
-    if (!fuxi_gdsc(FUXI_GDSCR_PHY)) return 0;
+    /* fuxi(73f): attempt the collapse-off write but do not let this
+     * false gate (bit31 clear even on healthy boots) abort the ladder;
+     * USB30 below stays fatal - the core glue lives in its domain. */
+    (void)fuxi_gdsc(FUXI_GDSCR_PHY);
     FUXI_STEP(0x20u);
     if (!fuxi_gdsc(FUXI_GDSCR_USB30)) return 0;
     FUXI_STEP(0x40u);
@@ -596,8 +599,10 @@ static int fuxi_usb_power_on(void)
         fuxi_qud_verdict[4] = *fuxi_gcc(FUXI_GDSCR_USB30);
         fuxi_qud_verdict[5] = fuxi_refclk;
         barrier(0);
-        if (((*fuxi_gcc(FUXI_GDSCR_PHY) >> 31) & 1u) == 0 ||
-            ((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) == 0) {
+        /* fuxi(73f): t39 - the PHY GDSCR word never shows POWER_UP here,
+         * it was a false gate firing the ladder on every boot. The USB30
+         * GDSC (warm: 0xf822f800) is the real cold-shape discriminator. */
+        if (((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) == 0) {
             fuxi_usb_power_on();
         }
     }

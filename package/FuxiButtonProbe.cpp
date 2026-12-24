@@ -251,6 +251,17 @@ void buttonsThread(void *, wait_result_t) {
         } else {
             printf("[fuxi-buttons] QUD cold boot silent, ladder=0x%x err=%u: to fastboot\n",
                    fuxi_qud_verdict[6], fuxi_qud_verdict[1]);
+            /* fuxi(73f): a silent cold boot has no console to hear the
+             * printf above, so encode the ladder climb in the arrival
+             * time: 8 s per rung completed (0 = died before rung 1).
+             * Subtract the ~165 s t37 base to read the rung count. */
+            unsigned ladder =
+                __atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE);
+            unsigned rung = 0;
+            for (unsigned r = 5; r < 18; r++) {
+                if ((ladder >> r) & 1u) rung = r - 4;
+            }
+            IOSleep(8000u * rung);
             requestBootloader("fuxi-qud-cold-fail");
         }
     }
