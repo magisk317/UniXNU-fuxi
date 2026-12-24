@@ -13,6 +13,7 @@
 #include <vm/vm_map_xnu.h>
 #endif
 #include <ipc/ipc_space.h>
+#include <ipc/ipc_entry.h>
 #include <ipc/ipc_port.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -126,6 +127,7 @@ struct fuxi_watch_row {
 	unsigned msg_src;        // header msgh_local_port
 	int msg_peer_pid;        // header-dest receiver (-1 unresolved, 0 kernel)
 	int main_xr;             // KERN_* of the register-x3 dest translate (0=ok)
+	unsigned xr_streak;        // fuxi(66): consecutive scans failing dest translate (rdesc gate)
 	int msg_rc;              // KERN_* of the header read (-2 = not attempted)
 	unsigned prt_otype;      // io_type (IKOT_*) of the register-dp port
 	uint64_t prt_ko;         // PAC-stripped ip_kobject of that port
@@ -516,6 +518,7 @@ scan_proc(proc_t p, void *arg)
 		ipc_port_t port = IP_NULL;
 		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
 		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
+		wr->xr_streak = (xr == KERN_SUCCESS) ? 0 : wr->xr_streak + 1;
 		if (xr == KERN_SUCCESS) {
 			if (ip_in_space(port, ipc_space_kernel)) {
 				wr->main_peer_pid = 0;
@@ -544,6 +547,51 @@ scan_proc(proc_t p, void *arg)
 			ip_mq_unlock(port);
 			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
 			fuxi_sbu_log("[fsc] ports-ok\n");
+		} else if (wr->xr_streak >= 3) {
+			/* fuxi(66): dest translate has now failed >=3 consecutive scans
+			 * (t27: launchd dp=0x6788b xr=15 for 300s+). Name the right: mirror
+			 * the kernel's OWN ipc_entry_lookup validity proofs - table_get is
+			 * bounds-checked, then generation and type must match the name.
+			 * No space lock (this scanner is lock-free throughout), but the
+			 * streak gate keeps us OFF live churning spaces mid right-teardown:
+			 * only a frozen hang scene reaches 3. Port fields are the proven
+			 * safe set only - kmsg derefs are NEVER re-added. */
+			ipc_entry_table_t tbl = is_active_table(space);
+			ipc_entry_t ent = (tbl != NULL) ?
+			    ipc_entry_table_get(tbl, MACH_PORT_INDEX(wr->main_dest_port)) : NULL;
+			char rb[192];
+			if (ent != NULL &&
+			    IE_BITS_TYPE(ent->ie_bits) != MACH_PORT_TYPE_NONE &&
+			    IE_BITS_GEN(ent->ie_bits) == MACH_PORT_GEN(wr->main_dest_port)) {
+				unsigned rtype = (unsigned)(IE_BITS_TYPE(ent->ie_bits) >> 16);
+				ipc_port_t dp = ent->ie_port;
+				if ((rtype & ~(unsigned)(MACH_PORT_TYPE_SEND |
+				      MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND_ONCE |
+				      MACH_PORT_TYPE_DEAD_NAME)) == 0 &&
+				    dp != IP_NULL) {
+					snprintf(rb, sizeof(rb),
+					    "[fsc] rdesc n=0x%x bits=0x%x type=0x%x ur=%u otype=%u "
+					    "sr=%u sor=%u mc=%u recv=%llx\n",
+					    wr->main_dest_port, (unsigned)ent->ie_bits, rtype,
+					    (unsigned)IE_BITS_UREFS(ent->ie_bits),
+					    (unsigned)dp->ip_object.io_type,
+					    (unsigned)dp->ip_srights, (unsigned)dp->ip_sorights,
+					    (unsigned)dp->ip_messages.imq_msgcount,
+					    (unsigned long long)FUXI_STRIP_DATA(dp->ip_receiver));
+					fuxi_emit(rb);
+				} else {
+					snprintf(rb, sizeof(rb),
+					    "[fsc] rdesc n=0x%x bits=0x%x type=0x%x port=%s\n",
+					    wr->main_dest_port, (unsigned)ent->ie_bits, rtype,
+					    (dp == IP_NULL) ? "null" : "set");
+					fuxi_emit(rb);
+				}
+			} else {
+				snprintf(rb, sizeof(rb),
+				    "[fsc] rdesc-absent n=0x%x xr=%d streak=%u\n",
+				    wr->main_dest_port, (int)xr, wr->xr_streak);
+				fuxi_emit(rb);
+			}
 		}
 	}
 	if (wr) {
