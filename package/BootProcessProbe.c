@@ -65,13 +65,19 @@ fuxi_uart_cmd_poll(void)
 		}
 		if (c >= 0x20 && c < 0x7f && g_uart_rx_len < sizeof(g_uart_rx_line)) {
 			g_uart_rx_line[g_uart_rx_len++] = c;
+			/* Check on append: the magic fires the moment its fourth byte
+			 * lands, so no trailing \r is required and a chunk split
+			 * mid-word is tolerated. (58 checked after the \r handler
+			 * flushed the line, so a terminated FXRB only ever echoed:
+			 * t15 seq 2903 proved echo-then-miss.)
+			 */
+			if (g_uart_rx_len >= 4 &&
+			    memcmp(g_uart_rx_line + g_uart_rx_len - 4, "FXRB", 4) == 0) {
+				printf("[uart-rx] FXRB: handing device back to fastboot\n");
+				fuxi_stall_exit_request("uart-fxrb");
+				g_uart_rx_len = 0;
+			}
 		}
-	}
-
-	if (g_uart_rx_len >= 4 &&
-	    memcmp(g_uart_rx_line + g_uart_rx_len - 4, "FXRB", 4) == 0) {
-		printf("[uart-rx] FXRB: handing device back to fastboot\n");
-		fuxi_stall_exit_request("uart-fxrb");
 	}
 }
 
