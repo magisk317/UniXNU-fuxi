@@ -292,8 +292,14 @@ void buttonsThread(void *, wait_result_t) {
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
              * the landing time now: base + 10 s x code. */
+            /* fuxi(73m): third digit - 20 s per rails-receipt low
+             * bit (ldoe1/ldoe3/ldob15, loop breaks on first miss so
+             * patterns are 0/1/3/7): landings 222 or 282/322/402.
+             * Receipts>0 with link still dead = rails theory
+             * executed and killed; receipts=0 = maps/lookup/TCS
+             * death upstream of a completed send. */
             (void)rung;
-            IOSleep(10000u * code);
+            IOSleep(10000u * code + 20000u * (fuxi_qud_verdict[2] & 7u));
             requestBootloader("fuxi-qud-cold-fail");
         }
     }
