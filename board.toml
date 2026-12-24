@@ -183,8 +183,7 @@ kernel_args = [
   "offline-legacy-transfer=1",
   "offline-legacy-cpu-present=1",
   "offline-legacy-phase=4",
-  # "offline-key-events=1" dropped on purpose: the load-bearing arg whose
-  # absence gives the 50w/51a/53b mid-boot logo hang this capture is for
+  "offline-key-events=1",
   "aks=1",
   "aks-sls=3",
   "gpu-power=9",
