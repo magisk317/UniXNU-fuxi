@@ -577,6 +577,13 @@ static int fuxi_rails_vote(void) {
         {"ldoe1", 880}, {"ldoe3", 1200}, {"ldob15", 1800}, {"ldob5", 3104}, {"ldof3", 912}};
     const uint8_t *db = (const uint8_t *)(uintptr_t)fuxi_cmdb_va;
     int ok = db != 0 && fuxi_rsc_va != 0;
+    /* fuxi(73v): per-window entry health into the CLEAN word (bits 4..7),
+     * read BEFORE any ok-guard - splits which ml_io_map died on cold. */
+    if (db) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x10u, __ATOMIC_RELEASE);
+    if (fuxi_rsc_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x20u, __ATOMIC_RELEASE);
+    if (db && *(const volatile uint32_t *)((uintptr_t)fuxi_cmdb_va + 4u) == QCOM_CMD_DB_MAGIC) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x40u, __ATOMIC_RELEASE);
+    { const uint32_t fuxi_drv0 = fuxi_rsc_va ? *(const volatile uint32_t *)(uintptr_t)fuxi_rsc_va : 0u;
+      if (fuxi_drv0 && fuxi_drv0 != 0xffffffffu) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x80u, __ATOMIC_RELEASE); }
     /* fuxi(73o): entry + window-health marks (spare verdict[6] bits
      * 24..26; the cold landing digit reads them). */
     FUXI_STEP(0x1000000u);
