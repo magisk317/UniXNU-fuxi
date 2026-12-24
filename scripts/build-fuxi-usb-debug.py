@@ -216,11 +216,17 @@ def main() -> None:
 extern unsigned int fuxi_qud_verdict[8];
 #define FUXI_TCSR_BASE 0x01fd5000ULL
 #define FUXI_EUSB2_BASE 0x088e3000ULL
+#define FUXI_SPMI_CORE 0x0c400000ULL
+#define FUXI_SPMI_CNFG 0x0c42d000ULL
+#define FUXI_SPMI_OBS 0x0c440000ULL
+#define FUXI_SPMI_CHN 0x0c500000ULL
 #define FUXI_GDSCR_PHY 0x50018u
 #define FUXI_GDSCR_USB30 0x39004u
 #define FUXI_BCR_USB30 0x39000u
 #define FUXI_BCR_QUSB2PHY 0x12000u
 static vm_offset_t fuxi_tcsr_va, fuxi_eusb2_va;
+static vm_offset_t fuxi_spmi_core_va, fuxi_spmi_cnfg_va;
+static volatile uint32_t *fuxi_spmi_obs, *fuxi_spmi_chn;
 /* Boot-freeze telemetry: the QUD-V box keeps redrawing verdict[6] for
  * 130s, so if a register access dies the ladder freezes at the last
  * completed step and names the fatal stage. */
@@ -288,18 +294,127 @@ static void fuxi_tcsr_rmw(uint32_t off, uint32_t set)
 }
 static void fuxi_eusb2_init(void)
 {
+    /* Full qcom_snps_eusb2_hsphy_init() (QcomEusb2Phy.h). The earlier copy
+     * stopped at entry 16 and never released POR (0x50), SIDDQ (0x54) or
+     * CMN_CTRL_OVERRIDE (0x94), leaving the PHY powered down even when
+     * every clock gate came up. */
     static const uint16_t offs[]  = {0x94,0x50,0x54,0x130,0x98,0xb8,0x54,0x5c,
-                                     0x60,0x60,0x58,0x68,0x68,0x6c,0x70,0x6c};
+                                     0x60,0x60,0x58,0x68,0x68,0x6c,0x70,0x6c,
+                                     0x64,0x7c,0x7c,0x7c,0x78,0x78,0x64,0x3c,
+                                     0x54,0x54,0x50,0x64,0x94};
     static const uint16_t masks[] = {0x02,0x02,0x09,0x04,0x40,0x01,0x70,0xff,
-                                     0x0f,0xf0,0xfe,0xfc,0x03,0x1f,0x07,0xc0};
+                                     0x0f,0xf0,0xfe,0xfc,0x03,0x1f,0x07,0xc0,
+                                     0x10,0x07,0x60,0x18,0x38,0xc0,0x0c,0x01,
+                                     0x02,0x04,0x02,0x08,0x02};
     static const uint16_t vals[]  = {0x02,0x02,0x09,0x04,0x00,0x01,0x40,0xc8,
-                                     0x00,0x00,0x00,0x20,0x01,0x10,0x00,0x40};
+                                     0x00,0x00,0x00,0x20,0x01,0x10,0x00,0x40,
+                                     0x10,0x00,0x40,0x08,0x18,0x00,0x0c,0x01,
+                                     0x02,0x00,0x00,0x00,0x00};
     unsigned int i;
     if (!fuxi_eusb2_va) return;
     for (i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
         volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(fuxi_eusb2_va + offs[i]);
         barrier(0); *p = (*p & ~(uint32_t)masks[i]) | vals[i]; barrier(0);
     }
+}
+/* ---- knife 73a cold-power additions (2026-12-24) -----------------------
+ * Port of the USB 2 slice of QcomDwc3.cpp bringUp for the power-button
+ * boot: the SPMI v7 arbiter of this board (spmi@c400000, EE 0) drives the
+ * PM8550B eUSB2 repeater (SID 7, peripheral 0xfd), the QSCRATCH pipe mux
+ * selects UTMI because the super-speed QMP path stays off, and GCTL is
+ * pre-set to the DEVICE role that the post-inspection gate demands.
+ * None of this runs on the fastboot RAM-boot path (GDSCs already up). */
+static uint32_t fuxi_spmi_cmd(uint32_t op, uint32_t addr)
+{
+    return (op << 27) | (addr << 4);
+}
+static int fuxi_spmi_wait(volatile uint32_t *ch)
+{
+    unsigned int i;
+    for (i = 0; i < 100u; i++) {
+        uint32_t value;
+        barrier(0); value = ch[2]; barrier(0);
+        if (value) return value == 1u;
+        delay_us(0, 10);
+    }
+    return 0;
+}
+static int fuxi_spmi_write(uint32_t addr, uint32_t value)
+{
+    volatile uint32_t *ch = fuxi_spmi_chn;
+    barrier(0); ch[4] = value; barrier(0);
+    ch[0] = fuxi_spmi_cmd(0u, addr);
+    return fuxi_spmi_wait(ch);
+}
+static int fuxi_spmi_read(uint32_t addr, uint32_t *value)
+{
+    volatile uint32_t *ch = fuxi_spmi_obs;
+    barrier(0); ch[0] = fuxi_spmi_cmd(1u, addr);
+    if (!fuxi_spmi_wait(ch)) return 0;
+    barrier(0); *value = ch[6]; barrier(0);
+    return 1;
+}
+static int fuxi_repeater_init(void)
+{
+    volatile uint32_t *core = (volatile uint32_t *)(uintptr_t)fuxi_spmi_core_va;
+    volatile uint32_t *cnfg = (volatile uint32_t *)(uintptr_t)fuxi_spmi_cnfg_va;
+    volatile uint32_t *obsmap, *chnmap;
+    uint32_t count, i, apid = 0xffffffffu, owner, status = 0;
+    barrier(0); count = core[0x4 / 4] & 0x7ffu; barrier(0);
+    for (i = 0; i < count && i < 1024u; i++) {
+        uint32_t map;
+        barrier(0); map = core[(0x2000u + 4u * i) / 4]; barrier(0);
+        if (((map >> 8) & 0xfffu) != 0x7fdu) continue;   /* SID 7, PID 0xfd */
+        barrier(0); owner = cnfg[i] & 7u; barrier(0);
+        if (apid == 0xffffffffu || owner == 0u) apid = i;
+    }
+    if (apid == 0xffffffffu) return 0;
+    obsmap = (volatile uint32_t *)(uintptr_t)
+        ml_io_map((vm_offset_t)FUXI_SPMI_OBS, 0x20u * (apid + 1u));
+    chnmap = (volatile uint32_t *)(uintptr_t)
+        ml_io_map((vm_offset_t)FUXI_SPMI_CHN, 0x1000u * (apid + 1u));
+    if (!obsmap || !chnmap) return 0;
+    fuxi_spmi_obs = obsmap + apid * (0x20u / 4u);
+    fuxi_spmi_chn = chnmap + apid * (0x1000u / 4u);
+    FUXI_STEP(0x400000u);
+    if (!fuxi_spmi_write(0x46u, 0x80u)) return 0;   /* repeater enable */
+    if (!fuxi_spmi_write(0x51u, 0x08u)) return 0;   /* PMIC tune table */
+    if (!fuxi_spmi_write(0x54u, 0x03u)) return 0;
+    if (!fuxi_spmi_write(0x57u, 0x05u)) return 0;
+    /* Device role: no F/V_CLK_19P2M force; the host's VBUS powers the
+     * repeater clock, exactly as QcomDwc3 repeater(true, false) does. */
+    if (!fuxi_spmi_write(0xe8u, 0u)) return 0;
+    if (!fuxi_spmi_write(0xedu, 0u)) return 0;
+    delay_us(0, 50);
+    if (!fuxi_spmi_read(0x08u, &status)) return 0;
+    fuxi_qud_verdict[7] = status | (apid << 16);
+    if (!(status & 0x80u)) return 0;                /* repeater not up */
+    FUXI_STEP(0x800000u);
+    return 1;
+}
+static void fuxi_core_glue(void)
+{
+    volatile uint32_t *usb = (volatile uint32_t *)(uintptr_t)native.usb_va;
+    volatile uint32_t *pipe, *hs, *ss, *gctl;
+    uint32_t v;
+    /* dwc3_qcom_select_utmi_clk: no PIPE clock until the QMP PHY runs. */
+    pipe = usb + 0xf8808 / 4;
+    barrier(0); *pipe = *pipe | (1u << 8); barrier(0); delay_us(0, 1000);
+    barrier(0); *pipe = *pipe | 1u | (1u << 3); barrier(0); delay_us(0, 1000);
+    barrier(0); *pipe = *pipe & ~(1u << 8); barrier(0);
+    /* vbusOverride(true) from QcomDwc3: the HS software session-valid bits
+     * are also set by the module's own acquire_vbus later; the SS bit is
+     * inert while the QMP PHY stays off. Idempotent either way. */
+    ss = usb + 0xf8830 / 4; hs = usb + 0xf8810 / 4;
+    barrier(0); *ss = *ss | (1u << 24); barrier(0);
+    barrier(0); *hs = *hs | (1u << 20) | (1u << 28); barrier(0);
+    /* QcomXnuUsbDebug rejects unless GCTL PRTCAPDIR == DEVICE; a cold core
+     * sits in the synthesis default. dwc3_init re-applies the same field
+     * during its own core soft reset, so this only opens the gate. */
+    gctl = usb + 0xc110 / 4;
+    barrier(0); v = *gctl; barrier(0);
+    barrier(0); *gctl = (v & ~(3u << 12)) | (2u << 12); barrier(0);
+    FUXI_STEP(0x200000u);
 }
 static int fuxi_usb_power_on(void)
 {
@@ -330,10 +445,15 @@ static int fuxi_usb_power_on(void)
     delay_us(0, 100);
     FUXI_STEP(0x8000u);
     fuxi_bcr_toggle(FUXI_BCR_QUSB2PHY, 150);
+    /* bringUp order: the repeater comes up before PHY init; the PHY's
+     * 19.2 MHz and the D+/D- path ride on the PMIC repeater. */
+    if (!fuxi_spmi_core_va || !fuxi_spmi_cnfg_va) return 0;
+    if (!fuxi_repeater_init()) return 0;
     FUXI_STEP(0x10000u);
     fuxi_eusb2_init();
     delay_us(0, 1000);
     FUXI_STEP(0x20000u);
+    fuxi_core_glue();
     return 1;
 }
 /* ---- end fuxi board recovery ---- */
@@ -362,9 +482,13 @@ static int fuxi_usb_power_on(void)
      * 0x2 ABL cleared the refclk gate, 0x8 inspection returned,
      * 0x10..0x20000 power-on stages, 0x40000/0x80000 retry inspection
      * entered/returned with its result in bits 24..31, 0x100000 init
-     * reached the qualified bring-up. */
+     * reached the qualified bring-up, 0x200000 core glue (UTMI pipe,
+     * VBUS override, GCTL device), 0x400000 repeater channels mapped,
+     * 0x800000 repeater status up (verdict[7] = PMIC status | apid<<16). */
     fuxi_tcsr_va = ml_io_map((vm_offset_t)FUXI_TCSR_BASE, 0x1000u);
     fuxi_eusb2_va = ml_io_map((vm_offset_t)FUXI_EUSB2_BASE, 0x200u);
+    fuxi_spmi_core_va = ml_io_map((vm_offset_t)FUXI_SPMI_CORE, 0x3000u);
+    fuxi_spmi_cnfg_va = ml_io_map((vm_offset_t)FUXI_SPMI_CNFG, 0x2000u);
     if (fuxi_tcsr_va) {
         uint32_t fuxi_refclk = fuxi_tcsr_read(0x118);
         FUXI_STEP(0x1u);
