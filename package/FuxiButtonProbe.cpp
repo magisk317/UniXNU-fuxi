@@ -308,7 +308,8 @@ void buttonsThread(void *, wait_result_t) {
              * executed and killed; receipts=0 = maps/lookup/TCS
              * death upstream of a completed send. */
             (void)rung;
-            IOSleep(10000u * code + 20000u * (fuxi_qud_verdict[2] & 7u));
+            (void)code; /* fuxi(73t): sleep zeroed, keep the digit computed */
+            IOSleep(0); /* fuxi(73t): BASE RE-ANCHOR - digit sleep zeroed, landing = pure boot+poll budget */
             requestBootloader("fuxi-qud-cold-fail");
         }
     }
