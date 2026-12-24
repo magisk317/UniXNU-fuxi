@@ -698,19 +698,21 @@ static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
 
 // fuxi(64): dedicated uart command thread. The scan thread is the known victim of the
 // mid-boot wedges (t23/t25: probe stream dies, trap never fires), so the FXRB pullback
-// and the kernel-liveness heartbeat must NOT ride it. 2 s poll: FXRB lands within ~2 s;
+// and the kernel-liveness heartbeat must NOT ride it. 200 ms poll (knife 66: t27 lost all but 2 bytes of a 35B burst to the
+// 2 s window; START_READ arms expire at stale-timescale, so the poll interval
+// IS the arm coverage): FXRB lands within ~1 s;
 // the [fx-hb] line every ~30 s distinguishes "kernel alive, scan dead" from total death.
 static void fuxiUartCmdThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-uart-cmd");
     IOSleep(5000);
     for (unsigned round = 0;; ++round) {
         fuxi_uart_cmd_poll();
-        if ((round % 15) == 14) {
+        if ((round % 150) == 149) {
             char hb[48];
-            snprintf(hb, sizeof hb, "[fx-hb r=%u]\n", round / 15u);
+            snprintf(hb, sizeof hb, "[fx-hb r=%u]\n", round / 150u);
             fuxi_sbu_log(hb);
         }
-        IOSleep(2000);
+        IOSleep(200);
     }
     thread_terminate(current_thread());
 }
