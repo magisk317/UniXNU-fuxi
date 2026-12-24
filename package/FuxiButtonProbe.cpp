@@ -280,7 +280,16 @@ void buttonsThread(void *, wait_result_t) {
             for (unsigned r = 5; r < 18; r++) {
                 if ((ladder >> r) & 1u) rung = r - 4;
             }
-            IOSleep(8000u * rung);
+            /* fuxi(73j): second telemetry digit - 10 s per state-code
+             * unit: bit0 ladder ran (0x10), bit1 refusal retry ran
+             * (0x80000), bit2 repeater STATUS read (verdict[7]), bit3 a
+             * module fail() recorded (verdict[1]). */
+            unsigned code = 0;
+            if ((ladder & 0x10u) != 0) code |= 1u;
+            if ((ladder & 0x80000u) != 0) code |= 2u;
+            if (fuxi_qud_verdict[7] != 0) code |= 4u;
+            if (fuxi_qud_verdict[1] != 0) code |= 8u;
+            IOSleep(8000u * rung + 10000u * code);
             requestBootloader("fuxi-qud-cold-fail");
         }
     }

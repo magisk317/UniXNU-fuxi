@@ -725,11 +725,17 @@ static int fuxi_usb_power_on(void)
     refuse_op = '''
     if (result != QusbQualified) {
         FUXI_STEP(0x8u);
-        if (result == QusbPowerDomainOff || result == QusbResetAsserted ||
-            result == QusbClockOff) {
+        /* fuxi(73j): t41-t43 proved the whitelist missed the cold shape's
+         * refusal code and the ladder never ran. Any non-Qualified
+         * inherited inspection now gets the ladder and one re-inspection.
+         * The RAM-boot shape inspects Qualified, so this retry cannot
+         * fire on a working console: the discriminator proves itself. */
+        if (1) {
             FUXI_STEP(0x40000u);
             if (((__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE)) & 0x20000u) == 0) {
-                fuxi_cold_collapse = 1; /* power-domain refuse: real collapse */
+                /* fuxi(73j): trust the GDSC word - a GDSC-up refusal runs
+                 * only the unconfigured tail, never BCR reset pulses. */
+                fuxi_cold_collapse = ((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) ? 0 : 1;
                 fuxi_usb_power_on();
             }
             QUSB_RESULT fuxi_retry = QcomUsbInspectInherited(physical_read, 0, &inherited);
