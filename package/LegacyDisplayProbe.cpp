@@ -22,6 +22,8 @@ extern "C" {
 #include <QcomXnuUsbDebug.h>
 }
 extern "C" unsigned int fuxi_qud_verdict[8];
+extern "C" void fuxi_sbu_log(const char *line);  // fuxi(64): SBU rack mirror sink (BootProcessProbe.c), fuse-bounded
+extern "C" void fuxi_uart_cmd_poll(void);        // fuxi(64): RX command channel drain + FXRB match (BootProcessProbe.c)
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -683,6 +685,36 @@ static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
     printf("%s\n", line);
 }
 
+// fuxi(64): per-stage mirror pulse with device time. t23/t25 scan-alone deaths went silent
+// BETWEEN probe ticks, where the rack mirror sees nothing because every glue-loop stage is
+// printf-only (console/QUD face). One short line per stage over the mirror; whichever pulse
+// is missing when the stream dies names the stage that ate the thread (fuxiLogIokitBusy's
+// IOKit registry walk and the native_legacy_direct MMIO reads are the wedge suspects).
+static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
+    char pb[64];
+    snprintf(pb, sizeof pb, "[frd r=%u t=%us s=%s]\n", round, sec, stage);
+    fuxi_sbu_log(pb);
+}
+
+// fuxi(64): dedicated uart command thread. The scan thread is the known victim of the
+// mid-boot wedges (t23/t25: probe stream dies, trap never fires), so the FXRB pullback
+// and the kernel-liveness heartbeat must NOT ride it. 2 s poll: FXRB lands within ~2 s;
+// the [fx-hb] line every ~30 s distinguishes "kernel alive, scan dead" from total death.
+static void fuxiUartCmdThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "fuxi-uart-cmd");
+    IOSleep(5000);
+    for (unsigned round = 0;; ++round) {
+        fuxi_uart_cmd_poll();
+        if ((round % 15) == 14) {
+            char hb[48];
+            snprintf(hb, sizeof hb, "[fx-hb r=%u]\n", round / 15u);
+            fuxi_sbu_log(hb);
+        }
+        IOSleep(2000);
+    }
+    thread_terminate(current_thread());
+}
+
 static void fuxiStallDiagThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-stall-diag");
     unsigned interval = 10;
@@ -697,19 +729,23 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
     for (unsigned round = 0; ; ++round) {
         if (!customInterval && round == 6) interval = 30;
         fuxiLogIokitBusy(sec, quietReported);
+        fuxiRoundPulse(round, sec, "iokit");
         fuxi_stall_diag_tick(sec);
+        fuxiRoundPulse(round, sec, "tick");
         // fuxi probe: WiFi bring-up state (WifiProbe.cpp stats/endpoint/MHI words, layouts documented there).
         printf("[fuxi-wifi t=%us] st=%d link=%x id=%x ms=%u | ep=%d %x %x | mhi=%d %x %x %x %x %x %x %x\n", sec,
                (int)native_wifi_stats[0], native_wifi_stats[13], native_wifi_stats[15], native_wifi_stats[16],
                (int)native_wifi_ep[0], native_wifi_ep[2], native_wifi_ep[3],
                (int)native_wifi_mhi[0], native_wifi_mhi[1], native_wifi_mhi[3], native_wifi_mhi[4], native_wifi_mhi[5],
                native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
+        fuxiRoundPulse(round, sec, "wifi");
         const volatile uint32_t *d = native_legacy_direct;
         printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d/%d)\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
                (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
+        fuxiRoundPulse(round, sec, "io");
         {
             char gbuf[224];
             snprintf(gbuf, sizeof gbuf,
@@ -726,6 +762,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                      (unsigned long long)native_adreno_fence_wake[2]);
             printf("%s\n", gbuf);
         }
+        fuxiRoundPulse(round, sec, "gpu");
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
             char abuf[256];
@@ -744,6 +781,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                      dg ? (unsigned)dg->host_clock : 0u);
             printf("%s\n", abuf);
         }
+        fuxiRoundPulse(round, sec, "audio");
         IOSleep(interval * 1000u);
         sec += interval;
     }
@@ -1161,6 +1199,9 @@ void native_legacy_display_late_probe(void) {
                             thread_t stallDiag = nullptr;
                             if (kernel_thread_start(fuxiStallDiagThread, nullptr, &stallDiag) == KERN_SUCCESS)
                                 thread_deallocate(stallDiag);
+                            thread_t uartCmd = nullptr;
+                            if (kernel_thread_start(fuxiUartCmdThread, nullptr, &uartCmd) == KERN_SUCCESS)
+                                thread_deallocate(uartCmd);
                         }
                         sheng_thermal_probe();
                         sheng_thermal_level_probe();
