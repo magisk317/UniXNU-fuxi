@@ -716,6 +716,14 @@ static int fuxi_usb_power_on(void)
     fuxi_spmi_cnfg_va = ml_io_map((vm_offset_t)FUXI_SPMI_CNFG, 0x2000u);
     fuxi_rsc_va = ml_io_map((vm_offset_t)FUXI_RSC_BASE, 0x10000u);
     fuxi_cmdb_va = ml_io_map((vm_offset_t)FUXI_CMDB_BASE, FUXI_CMDB_BYTES);
+    /* fuxi(73w): post-map alive booleans, verdict[1] bits 8..11. Cold
+     * boots keep verdict[1] raw (the kernel mirror worker only spawns
+     * on the success path); these split low-MMIO vs high-MMIO vs
+     * DRAM-class ml_io_map death. t63 proved tcsr (0x01fd5000) alive. */
+    if (fuxi_eusb2_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x100u, __ATOMIC_RELEASE);
+    if (fuxi_spmi_core_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x200u, __ATOMIC_RELEASE);
+    if (fuxi_rsc_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x400u, __ATOMIC_RELEASE);
+    if (fuxi_cmdb_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x800u, __ATOMIC_RELEASE);
     if (fuxi_tcsr_va) {
         uint32_t fuxi_refclk = fuxi_tcsr_read(0x118);
         FUXI_STEP(0x1u);

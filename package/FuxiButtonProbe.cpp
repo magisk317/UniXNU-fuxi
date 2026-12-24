@@ -300,9 +300,11 @@ void buttonsThread(void *, wait_result_t) {
              * alive, b2 retry-block call, b3 vote reached. The verdict[6]
              * marks retire: the retry block ORs (result<<24) over them -
              * t52..t61 cold mark reads were refusal-code ghosts. */
-            /* fuxi(73v): digit = window entry health (verdict[1] bits 4..7):
-             * b4 cmdb mapped, b5 rsc mapped, b6 magic, b7 drv-id alive. */
-            code |= (fuxi_qud_verdict[1] >> 4) & 0xFu;
+            /* fuxi(73w): digit = map-block alive booleans (verdict[1]
+             * bits 8..11): eusb2, spmi-core, rsc, cmdb. Cold-clean word
+             * (mirror worker never runs on refused boots); RAM reads of
+             * verdict[1] are the status mirror - decode cold only. */
+            code |= (fuxi_qud_verdict[1] >> 8) & 0xFu;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
              * the landing time now: base + 10 s x code. */
