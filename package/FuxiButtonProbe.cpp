@@ -288,9 +288,11 @@ void buttonsThread(void *, wait_result_t) {
             /* fuxi(73o): the old bits 0x10/0x80000 are proven-always-
              * clear on cold (wasted); the digit now reads the vote's
              * own health marks instead. */
-            if ((ladder & 0x1000000u) != 0) code |= 1u; /* vote reached */
-            if ((ladder & 0x2000000u) != 0) code |= 2u; /* fuxi(73p): cmd-db magic (db+4) */
-            if ((ladder & 0x4000000u) != 0) code |= 4u; /* fuxi(73p): RSC drv id alive */
+            /* fuxi(73q): marks proven alive on cold (t54 code 15);
+             * the digit now reads the vote's first-death return code
+             * (verdict[2] bits 8..10: 1 NoDb, 2 Missing, 3 Corrupt,
+             * 5 Argument, 6 dead layout). */
+            code |= (fuxi_qud_verdict[2] >> 8) & 7u;
             if (fuxi_qud_verdict[1] != 0) code |= 8u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates

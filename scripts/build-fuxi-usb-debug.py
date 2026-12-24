@@ -549,7 +549,7 @@ static int fuxi_rpmh_send(uint32_t addr, uint32_t value) {
     }
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&layout, FUXI_RPMH_TCS, &addr, &value, 1, writes, 16);
-    if (!n) return 0;
+    if (!n) { fuxi_qud_verdict[2] |= 6u << 8; return 0; } /* fuxi(73q): alive-but-unknown drv version -> dead layout */
     for (unsigned i = 0; i < n; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
     /* fuxi(73n): upstream's lambda never inspects done - it sleeps 2 ms
      * then finishes. Spin the window UNCONDITIONALLY (it is the settle
@@ -581,7 +581,9 @@ static int fuxi_rails_vote(void) {
       if (ok && fuxi_drv && fuxi_drv != 0xffffffffu) FUXI_STEP(0x4000000u); }
     for (unsigned i = 0; i < sizeof rails / sizeof rails[0] && ok; ++i) {
         QcomRpmhResource res;
-        if (qcom_cmd_db_find(db, FUXI_CMDB_BYTES, rails[i].name, &res)) {ok = 0; break;}
+        const int fr = qcom_cmd_db_find(db, FUXI_CMDB_BYTES, rails[i].name, &res);
+        if (fr) { /* fuxi(73q): latch first find death (NoDb=1, Missing=2, Corrupt=3, Argument=5) */
+            fuxi_qud_verdict[2] |= (unsigned)(fr == QcomRpmhNoDb ? 1u : fr == QcomRpmhMissing ? 2u : fr == QcomRpmhCorrupt ? 3u : fr == QcomRpmhArgument ? 5u : 0u) << 8; ok = 0; break; } /* fuxi(73q.1): comparison chain - int negate tripped the ubsan import gate */
         if (!fuxi_rpmh_send(res.address + 8, 7) || !fuxi_rpmh_send(res.address, rails[i].mv) ||
             !fuxi_rpmh_send(res.address + 4, 1)) {ok = 0; break;}
         fuxi_qud_verdict[2] |= 1u << i;
