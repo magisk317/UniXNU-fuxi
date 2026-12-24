@@ -748,7 +748,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
 		char ul[400];
-		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
+		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx t=%us\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
@@ -757,7 +757,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		    w->main_dest_port, w->main_rcv_port,
 		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
-		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
+		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr, sec);
 		fuxi_emit(ul);
 		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
 			char ln[80];
@@ -905,6 +905,32 @@ fuxi_stall_diag_tick(unsigned sec)
 #define SBU_ABORT_TIMEOUT_US   2000u
 #define SBU_STRIKE_LIMIT       16u
 
+/*
+ * fuxi(64): RX on the S sequencer of the same SE, ported verbatim from the
+ * receive_ready/receive_data pair of fuxi-geni-serial-console.patch (the 58-era
+ * console driver whose RX wire t15 proved live: PL2303 TX -> SBU -> GENI RX).
+ * TX rides M, RX rides S: the two sequencers never contend.
+ */
+#define SBU_S_CMD0             0x630u
+#define SBU_S_IRQ_STATUS       0x640u
+#define SBU_RX_FIFO            0x780u
+#define SBU_RX_FIFO_STATUS     0x804u
+#define SBU_RX_WATERMARK       0x810u
+#define SBU_RX_RFR_WMARK       0x814u
+#define SBU_RX_PACK_CFG0       0x284u
+#define SBU_RX_PACK_CFG1       0x288u
+#define SBU_UART_RX_WORD_LEN   0x28cu
+#define SBU_UART_RX_STALE_CNT  0x294u
+#define SBU_START_READ         (0x1u << 27)
+#define SBU_RX_WC_MASK         0x01ffffffu
+#define SBU_RX_LAST            (1u << 31)
+#define SBU_RX_LAST_VALID_SHFT 28u
+#define SBU_BYTES_PER_WORD     4u
+#define SBU_RX_WM_LEVEL        8u
+#define SBU_RX_RFR_LEVEL       14u
+#define SBU_RX_STALE_TICKS     160u
+#define SBU_RX_BITS_PER_CHAR   8u
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 static volatile uint32_t *g_sbu;
@@ -981,6 +1007,73 @@ sbu_abort_s(void)
 	g_sbu[SBU_FORCE_DEFAULT / 4] = SBU_FORCE_DEF_BIT;
 }
 
+static uint32_t g_rx_cached_bytes;
+static unsigned g_rx_cached_cnt;
+
+/* geni_se_setup_s_cmd(UART_START_READ, 0). Polled RX has no IRQ to re-arm it. */
+static void
+sbu_rx_arm(void)
+{
+	g_sbu[SBU_S_IRQ_CLEAR / 4] = g_sbu[SBU_S_IRQ_STATUS / 4];
+	g_sbu[SBU_S_CMD0 / 4] = SBU_START_READ;
+}
+
+static unsigned
+sbu_receive_ready(void)
+{
+	if (g_sbu_state != 1) {
+		return 0;
+	}
+	if (g_rx_cached_cnt > 0) {
+		return 1;
+	}
+	if ((g_sbu[SBU_RX_FIFO_STATUS / 4] & SBU_RX_WC_MASK) != 0) {
+		return 1;
+	}
+	if ((g_sbu[SBU_STATUS / 4] & SBU_S_ACTIVE) == 0) {
+		sbu_rx_arm();
+	}
+	return 0;
+}
+
+/*
+ * qcom_geni_serial_get_char(). Unlike the 58 patch version this does NOT clear
+ * the M sequencer's IRQ status: TX putc runs on another thread and its
+ * watermark/DONE events must not be swept between register reads. Only S-side
+ * events belong to RX.
+ */
+static uint8_t
+sbu_receive_data(void)
+{
+	if (g_rx_cached_cnt == 0) {
+		uint32_t status;
+		uint32_t word_cnt;
+
+		g_sbu[SBU_S_IRQ_CLEAR / 4] = g_sbu[SBU_S_IRQ_STATUS / 4];
+		status = g_sbu[SBU_RX_FIFO_STATUS / 4];
+		word_cnt = status & SBU_RX_WC_MASK;
+		if (word_cnt == 0) {
+			return 0xff;
+		}
+		g_rx_cached_bytes = g_sbu[SBU_RX_FIFO / 4];
+		g_rx_cached_cnt = SBU_BYTES_PER_WORD;
+		if ((word_cnt == 1) && (status & SBU_RX_LAST)) {
+			uint32_t valid = (status >> SBU_RX_LAST_VALID_SHFT) & 0x7u;
+			/* A zero byte count means a full FIFO word, as in Linux. */
+			if ((valid > 0) && (valid <= SBU_BYTES_PER_WORD)) {
+				g_rx_cached_cnt = valid;
+			}
+		}
+	}
+	if (g_rx_cached_cnt == 0) {
+		return 0xff;
+	}
+	g_rx_cached_cnt--;
+	uint8_t c = (uint8_t)(g_rx_cached_bytes & 0xffu);
+	g_rx_cached_bytes >>= 8;
+	return c;
+}
+
 static void
 sbu_init(void)
 {
@@ -1019,6 +1112,18 @@ sbu_init(void)
 	g_sbu[SBU_TX_PACK_CFG1 / 4] = SBU_PACK_CFG1_VAL;
 	g_sbu[SBU_BYTE_GRAN / 4] = 0;
 	g_sbu[SBU_TX_WATERMARK / 4] = SBU_WM_LEVEL;
+
+	/* fuxi(64): RX packing, watermarks and the stale timeout that closes a
+	 * partial FIFO word (RX_LAST), then arm the S-sequencer streaming read. */
+	g_sbu[SBU_RX_PACK_CFG0 / 4] = SBU_PACK_CFG0_VAL;
+	g_sbu[SBU_RX_PACK_CFG1 / 4] = SBU_PACK_CFG0_VAL;
+	g_sbu[SBU_UART_RX_WORD_LEN / 4] = SBU_RX_BITS_PER_CHAR;
+	g_sbu[SBU_RX_WATERMARK / 4] = SBU_RX_WM_LEVEL;
+	g_sbu[SBU_RX_RFR_WMARK / 4] = SBU_RX_RFR_LEVEL;
+	g_sbu[SBU_UART_RX_STALE_CNT / 4] = SBU_RX_STALE_TICKS;
+	g_rx_cached_bytes = 0;
+	g_rx_cached_cnt = 0;
+	sbu_rx_arm();
 }
 
 /* qcom_geni_serial_setup_tx() + qcom_geni_serial_poll_put_char(), TX subset. */
@@ -1053,30 +1158,104 @@ sbu_putc(uint8_t c)
 	g_sbu_strikes = 0;
 }
 
+/* fuxi(64): TX serialization between the scan witness and the uart-cmd echo/
+ * heartbeat (the repo-proven touch-probe pattern: __atomic_exchange_n + yield).
+ * Holds are one line of TX (~1.5 ms at 115200 worst case); diagnostic engine. */
+static volatile uint32_t g_sbu_tx_lock;
+
+static void
+sbu_tx_lock(void)
+{
+	while (__atomic_exchange_n(&g_sbu_tx_lock, 1u, __ATOMIC_ACQUIRE)) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+}
+
+static void
+sbu_tx_unlock(void)
+{
+	__atomic_store_n(&g_sbu_tx_lock, 0u, __ATOMIC_RELEASE);
+}
+
 void
 fuxi_sbu_log(const char *line)
 {
+	/* fuxi(64): two threads now TX (scan witness + uart-cmd echo/heartbeat);
+	 * the M-sequencer transaction sequence must not interleave. An interrupt
+	 * lock is acceptable here: worst-case hold is one line (~1.5 ms at
+	 * 115200) and this is a diagnostic engine. */
+	sbu_tx_lock();
 	if (g_sbu_state == 0) {
 		unsigned en = 0;
 
 		if (!(PE_parse_boot_argn("fuxi-sbu", &en, sizeof(en)) && en == 1)) {
 			g_sbu_state = 2;
+			sbu_tx_unlock();
 			return;
 		}
 		vm_offset_t va = ml_io_map((vm_offset_t)SBU_SE_BASE, SBU_MAP_SIZE);
 
 		if (va == 0) {
 			g_sbu_state = 2;
+			sbu_tx_unlock();
 			return;
 		}
 		g_sbu = (volatile uint32_t *)(uintptr_t)va;
 		sbu_init();
 		g_sbu_state = 1;
 	}
-	if (g_sbu_state != 1) {
-		return;
+	if (g_sbu_state == 1) {
+		for (; *line != '\0'; line++) {
+			sbu_putc((uint8_t)*line);
+		}
 	}
-	for (; *line != '\0'; line++) {
-		sbu_putc((uint8_t)*line);
+	sbu_tx_unlock();
+}
+
+/*
+ * fuxi(64) uart command channel, port of 58/58b onto the native RX above:
+ * host 'printf FXRB > /dev/ttyUSB0' rides PL2303 TX -> SBU -> this SE's RX
+ * FIFO; the magic fires on append (58b lesson: newline-independent,
+ * chunk-split tolerant) and hands the device back through the stall-exit leg
+ * (PMIC SDAM cell + PSCI reset, 55f real fastboot leg). Echoes lifetime-capped.
+ * Called ONLY from the dedicated fuxi-uart-cmd glue thread: single consumer,
+ * so the RX word cache and line buffer need no lock.
+ */
+static char g_uart_rx_line[64];
+static unsigned g_uart_rx_len;
+static unsigned g_uart_rx_echoes;
+
+void
+fuxi_uart_cmd_poll(void)
+{
+	char chunk[24];
+	int n = 0;
+
+	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
+		chunk[n++] = (char)sbu_receive_data();
+	}
+
+	for (int i = 0; i < n; i++) {
+		char c = chunk[i];
+		if (c == '\r' || c == '\n') {
+			if (g_uart_rx_len && g_uart_rx_echoes < 16) {
+				char eb[96];
+
+				g_uart_rx_echoes++;
+				snprintf(eb, sizeof eb, "[uart-rx] %.*s\n", (int)g_uart_rx_len, g_uart_rx_line);
+				fuxi_emit(eb);
+			}
+			g_uart_rx_len = 0;
+			continue;
+		}
+		if (c >= 0x20 && c < 0x7f && g_uart_rx_len < sizeof(g_uart_rx_line)) {
+			g_uart_rx_line[g_uart_rx_len++] = c;
+			if (g_uart_rx_len >= 4 &&
+			    memcmp(g_uart_rx_line + g_uart_rx_len - 4, "FXRB", 4) == 0) {
+				fuxi_emit("[uart-rx] FXRB: handing device back to fastboot\n");
+				fuxi_stall_exit_request("uart-fxrb");
+				g_uart_rx_len = 0;
+			}
+		}
 	}
 }
