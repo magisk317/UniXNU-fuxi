@@ -552,7 +552,7 @@ static int fuxi_rpmh_send(uint32_t addr, uint32_t value) {
     if (!n) return 0;
     for (unsigned i = 0; i < n; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
     unsigned done = 0;
-    for (unsigned i = 0; i < 200000u && !done; ++i) {
+    for (unsigned i = 0; i < 20000u && !done; ++i) { /* fuxi(73k): keep the poll off the boot clock */
         barrier(0);
         if ((rsc[(FUXI_RPMH_TCS_BASE + layout.irq_status) / 4u] >> FUXI_RPMH_TCS) & 1u) done = 1;
     }

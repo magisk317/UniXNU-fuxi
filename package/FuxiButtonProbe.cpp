@@ -289,7 +289,11 @@ void buttonsThread(void *, wait_result_t) {
             if ((ladder & 0x80000u) != 0) code |= 2u;
             if (fuxi_qud_verdict[7] != 0) code |= 4u;
             if (fuxi_qud_verdict[1] != 0) code |= 8u;
-            IOSleep(8000u * rung + 10000u * code);
+            /* fuxi(73k): rung term retired - t44's 263 s admitted no
+             * (rung, code) solution, so the code digit alone modulates
+             * the landing time now: base + 10 s x code. */
+            (void)rung;
+            IOSleep(10000u * code);
             requestBootloader("fuxi-qud-cold-fail");
         }
     }
