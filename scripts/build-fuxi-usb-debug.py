@@ -750,6 +750,10 @@ static int fuxi_usb_power_on(void)
             fail(QCOM_USB_DEBUG_INHERITED_STATE_REFUSED, 0); goto out;
         }
     }
+    /* fuxi(73l): cold inspects Qualified and never reaches the
+     * ladder, so the vote lives here now; RAM-boot sees these as
+     * idempotent re-votes of ABL's own values. */
+    if (!fuxi_rails_vote()) FUXI_STEP(0x200000u);
     FUXI_STEP(0x100000u);
 '''
     ready_anchor = 'if (dwc3_ready(native.core)) break;'

@@ -282,12 +282,12 @@ void buttonsThread(void *, wait_result_t) {
             }
             /* fuxi(73j): second telemetry digit - 10 s per state-code
              * unit: bit0 ladder ran (0x10), bit1 refusal retry ran
-             * (0x80000), bit2 repeater STATUS read (verdict[7]), bit3 a
+             * (0x80000), bit2 rails voted (verdict[2] != 0), bit3 a
              * module fail() recorded (verdict[1]). */
             unsigned code = 0;
             if ((ladder & 0x10u) != 0) code |= 1u;
             if ((ladder & 0x80000u) != 0) code |= 2u;
-            if (fuxi_qud_verdict[7] != 0) code |= 4u;
+            if (fuxi_qud_verdict[2] != 0) code |= 4u; /* fuxi(73l): rails receipts */
             if (fuxi_qud_verdict[1] != 0) code |= 8u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
