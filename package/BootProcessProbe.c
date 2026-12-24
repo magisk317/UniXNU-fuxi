@@ -46,7 +46,7 @@ void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 
 #define FUXI_TOP_CPU 5
 #define FUXI_TOP_MEM 5
-#define FUXI_WATCHED 9
+#define FUXI_WATCHED 10
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
 
@@ -71,6 +71,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"audiomxd",
 	"iconservicesagent",
 	"lsd",
+	"launchd",  /* fuxi(63): t24 named the black hole = launchd's RPC inbox (114 deep, head kid 0x400000CF frozen). It was the only watched-able prime suspect missing from the table. */
 };
 
 struct fuxi_prev_thr {
