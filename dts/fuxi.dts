@@ -42,6 +42,24 @@
         e-apfs = <1>;
     };
 
+    // XNU serial console: the SM8550 debug GENI UART (fuxi stock FDT
+    // /soc/qcom,qupv3_1_geni_se@ac0000/qcom,qup_uart@a9c000). XBL/ABL configure it
+    // 115200-8-N-1; the ADT carries the absolute physical base because 0x0a9c000
+    // lies below the 16 MiB arm-io window base the ADT generator enforces, so a
+    // window-relative "reg" cannot express it. pexpert/arm/pe_serial.c
+    // (patches/xnu/fuxi-geni-serial-console.patch) reads unixnu,console-base and
+    // maps it; [adt.defaults.u32] serial-device in board.toml points
+    // get_serial_device_phandle at this node's AAPL,phandle (arbitrary value,
+    // unique in this ADT), and the fuxi-uart-sbu=1 boot-arg drives the GPIO
+    // bit-banged output the PL2303 cable on the Type-C SBU lines listens to.
+    uart0 {
+        compatible = "qcom,geni-uart";
+        unixnu,adt-name = "uart0";
+        unixnu,console-base = <0x0a9c000>;
+        AAPL,phandle = <0x52485441>;
+        status = "okay";
+    };
+
     memory@80000000 {
         device_type = "memory";
         // Single contiguous XNU handoff window (verified 8 GiB slice 0x8c0004000..0xac0004000

@@ -1,0 +1,563 @@
+# fuxi GENI UART polled serial console for the xnu-12377 tree.
+#
+# The fuxi (SM8550) debug UART is a Qualcomm GENI serial engine
+# (qup_uart@a9c000, qupv3_1 wrapper@ac0000) that XBL/ABL program as
+# 115200-8-N-1; the UEFI stage logs to the framebuffer, so the engine is
+# untouched between ABL exit and XNU serial_init. pe_serial.c only knows
+# Apple silicon UARTs (samsung S5L, DockChannel, PL011), so kprintf has no
+# backend and serial_init returns 0 (pexpert/arm/pe_serial.c:876,
+# osfmk/arm/arm_init.c:602): the boot prints through the framebuffer
+# BootProgress painter only and the PL2303 line stays silent.
+#
+# This adds a FIFO-mode polled GENI driver registered for the
+# "qcom,geni-uart" compatible string, behind GENI_UART in the board header.
+# Every offset and both sequences come from the pinned SM8550 Linux tree
+# (include/linux/soc/qcom/geni-se.h, drivers/soc/qcom/qcom-geni-se.c,
+# drivers/tty/serial/qcom_geni_serial.c):
+#
+#   TX FIFO port      SE_GENI_TX_FIFOn        0x700
+#   TX FIFO status    SE_GENI_TX_FIFO_STATUS  0x800
+#   TX watermark      SE_GENI_TX_WATERMARK_REG 0x80c
+#   RX FIFO port      SE_GENI_RX_FIFOn        0x780
+#   RX FIFO status    SE_GENI_RX_FIFO_STATUS  0x804
+#   M sequencer cmd   SE_GENI_M_CMD0          0x600   (opcode << 27)
+#   M cmd control     SE_GENI_M_CMD_CTRL_REG  0x604   (cancel/abort)
+#   M IRQ status      SE_GENI_M_IRQ_STATUS    0x610
+#   M IRQ clear       SE_GENI_M_IRQ_CLEAR     0x618
+#   S sequencer cmd   SE_GENI_S_CMD0          0x630
+#   S IRQ status/clear SE_GENI_S_IRQ_STATUS/CLEAR 0x640/0x648
+#   DMA mode          SE_GENI_DMA_MODE_EN     0x258
+#   DMA interface     SE_DMA_IF_EN            0x2004 (vendor)
+#
+# The same map is pinned independently by the UniXNU GeniSpi driver
+# (drivers/QcomGeniSpi/GeniSpi.h), UniXNU-sheng's GeniI2c.h and
+# QcaBluetooth/src/qbt_geni_regs.h, and the hakios Goodix driver
+# (drivers/input/hakios.goodix.c). This driver used to write the TX word to
+# 0x100, which is not a GENI SE register in any of them: that write went to
+# an unimplemented offset, so the FIFO never queued a byte and the line stayed
+# silent apart from line noise.
+#
+# TX is qcom_geni_serial_poll_put_char(): TX_WATERMARK_REG=DEF_TX_WM(2),
+# TX_TRANS_LEN=1, M_CMD0=UART_START_TX<<27, wait M_TX_FIFO_WATERMARK_EN(BIT30)
+# in M_IRQ_STATUS, write SE_GENI_TX_FIFOn, clear that bit in M_IRQ_CLEAR, then
+# poll_tx_done() on M_CMD_DONE_EN(BIT0) and, when that times out, write
+# M_GENI_CMD_ABORT to M_CMD_CTRL_REG and clear both done/abort.
+#
+# RX is qcom_geni_serial_start_rx()/stop_rx()/get_char(): abort any active
+# secondary command first, then setup_s_cmd(UART_START_READ, 0), poll
+# RX_FIFO_STATUS word count, read RX_FIFOn and honour RX_LAST/RX_LAST_BYTE_VALID
+# for a partially filled word.
+#
+# The engine is never reconfigured past that: word length, packing and baud
+# stay exactly as ABL left them (the driver does re-assert 8-N-1 and the
+# 8-bit packing rule XBL uses, which is idempotent). The init only silences
+# IRQs, forces FIFO mode, drops stale IRQ state and restarts the sequencers.
+#
+# Every wait is bounded by CNTPCT/CNTFRQ rather than by a raw MMIO loop count:
+# this code is on the kprintf path, a wedged engine must not spin forever, and
+# an unbounded poll burst is what made the screen jump 20-30 seconds at a time
+# in the 2026-11-20 session. The counter budget is 2 ms for the watermark,
+# 20 ms for command completion and 2 ms for abort confirmation, and 16
+# consecutive TX failures disable the console instead of retrying forever.
+#
+# The node carries "unixnu,console-base" (absolute 0x0a9c000) instead of a
+# window-relative "reg" because 0xa9c000 is below the 16 MiB arm-io base the
+# ADT generator requires (scripts/unixnu/devicetree.py arm_io_window).
+
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -34,6 +34,8 @@
+ #define HAS_NATIVE_PAC            1
+ #endif
+ 
++#define GENI_UART 1
++
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
+ /* Apple CPMU registers are implementation defined; counters stay off and
+
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,6 +47,7 @@ typedef enum serial_device {
+ 	SERIAL_APPLE_UART=0x1,
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PL011_UART=0x4,
++	SERIAL_GENI_UART=0x10,
+ 	SERIAL_DCC_UART=0x8
+ } serial_device_t;
+ 
+
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -199,6 +199,458 @@ MARK_AS_HIBERNATE_DATA static vm_offset_t dockchannel_uart_base = 0;
+ static volatile pl011_registers_t *pl011_registers = NULL;
+ #endif /* PL011_UART */
+ 
++#ifdef GENI_UART
++/*
++ * Qualcomm GENI serial engine (QUP), polled FIFO console.
++ *
++ * fuxi's debug UART is qup_uart@a9c000 under the qupv3_1 wrapper (@ac0000),
++ * which XBL/ABL program and drive as the 115200-8-N-1 debug console. pe_serial
++ * has no backend for it, so without this driver kprintf never leaves the
++ * framebuffer painter.
++ *
++ * Register offsets and the polled TX/RX sequences follow
++ * include/linux/soc/qcom/geni-se.h, drivers/soc/qcom/qcom-geni-se.c and
++ * drivers/tty/serial/qcom_geni_serial.c of the pinned SM8550 tree. The TX FIFO
++ * port is SE_GENI_TX_FIFOn 0x700: the Linux header, msm_geni_serial.c, the
++ * UniXNU GeniSpi driver, UniXNU-sheng's GeniI2c and QcaBluetooth headers and
++ * the hakios Goodix driver all pin the same map (TX_FIFOn 0x700,
++ * TX_FIFO_STATUS 0x800, TX_WATERMARK 0x80c). The 0x100 this driver used before
++ * is not a GENI SE register at all, so every "transmit" wrote an unimplemented
++ * offset and the FIFO never received a byte.
++ *
++ * Polled TX is the exact qcom_geni_serial_poll_put_char() sequence: program the
++ * TX watermark, start a one-byte TX command, wait for
++ * M_TX_FIFO_WATERMARK_EN, write the FIFO word, clear that status bit, then wait
++ * for M_CMD_DONE and abort the command if it never completes.
++ *
++ * The engine is left in FIFO mode with the frame format XBL programmed (8 data
++ * bits, 1 stop bit, no parity, CTS ignored) and the packing rule
++ * geni_se_config_packing(8 bits, 4 bytes per FIFO word) installs. The baud rate
++ * and the serial clock divider are never touched.
++ *
++ * Every wait is bounded by the architectural counter (CNTPCT/CNTFRQ): this
++ * driver sits on the kprintf path, so a wedged engine must never spin forever
++ * and must never turn the console into an unbounded burst of MMIO reads.
++ */
++typedef volatile uint32_t geni_reg_t;
++
++/* Common GENI SE registers (geni-se.h / qcom-geni-se.c). */
++#define GENI_SE_GENI_FORCE_DEFAULT  0x020u
++#define GENI_SE_GENI_OUTPUT_CTRL    0x024u
++#define GENI_SE_GENI_CGC_CTRL       0x028u
++#define GENI_SE_STATUS              0x040u  /* M_CMD_ACTIVE bit0, S_CMD_ACTIVE bit12 */
++#define GENI_SE_GENI_BYTE_GRAN      0x254u
++#define GENI_SE_GENI_DMA_MODE_EN    0x258u
++#define GENI_SE_UART_TX_TRANS_CFG   0x25cu
++#define GENI_SE_GENI_TX_PACK_CFG0   0x260u
++#define GENI_SE_GENI_TX_PACK_CFG1   0x264u
++#define GENI_SE_UART_TX_WORD_LEN    0x268u
++#define GENI_SE_UART_TX_STOP_BIT    0x26cu
++#define GENI_SE_UART_TX_TRANS_LEN   0x270u
++#define GENI_SE_UART_RX_TRANS_CFG   0x280u
++#define GENI_SE_GENI_RX_PACK_CFG0   0x284u
++#define GENI_SE_GENI_RX_PACK_CFG1   0x288u
++#define GENI_SE_UART_RX_WORD_LEN    0x28cu
++#define GENI_SE_UART_RX_STALE_CNT   0x294u
++#define GENI_SE_GENI_M_CMD0         0x600u  /* M sequencer opcode */
++#define GENI_SE_GENI_M_CMD_CTRL_REG 0x604u  /* cancel/abort control */
++#define GENI_SE_GENI_M_IRQ_STATUS   0x610u
++#define GENI_SE_GENI_M_IRQ_EN       0x614u
++#define GENI_SE_GENI_M_IRQ_CLEAR    0x618u
++#define GENI_SE_GENI_S_CMD0         0x630u
++#define GENI_SE_GENI_S_CMD_CTRL_REG 0x634u
++#define GENI_SE_GENI_S_IRQ_STATUS   0x640u
++#define GENI_SE_GENI_S_IRQ_EN       0x644u
++#define GENI_SE_GENI_S_IRQ_CLEAR    0x648u
++#define GENI_SE_GENI_TX_FIFOn       0x700u  /* FIFO-mode TX word port */
++#define GENI_SE_GENI_RX_FIFOn       0x780u  /* FIFO-mode RX word port */
++#define GENI_SE_GENI_TX_FIFO_STATUS 0x800u  /* bits 27:0, words queued */
++#define GENI_SE_GENI_RX_FIFO_STATUS 0x804u  /* bits 24:0 words, 31 RX_LAST, 30:28 last count */
++#define GENI_SE_GENI_TX_WATERMARK   0x80cu
++#define GENI_SE_GENI_RX_WATERMARK   0x810u
++#define GENI_SE_GENI_RX_RFR_WMARK   0x814u
++#define GENI_SE_DMA_TX_IRQ_CLEAR    0xc44u
++#define GENI_SE_DMA_TX_IRQ_EN       0xc48u
++#define GENI_SE_DMA_RX_IRQ_CLEAR    0xd44u
++#define GENI_SE_DMA_RX_IRQ_EN       0xd48u
++#define GENI_SE_GSI_EVENT_EN        0xe18u
++#define GENI_SE_IRQ_EN              0xe1cu
++#define GENI_SE_DMA_IF_EN           0x2004u /* vendor DMA interface enable: bit0 TX, bit1 RX */
++
++/* Field values the sequences below program. */
++#define GENI_M_CMD_ACTIVE           (1u << 0)
++#define GENI_S_CMD_ACTIVE           (1u << 12)
++#define GENI_M_GENI_CMD_ABORT       (1u << 1)
++#define GENI_S_GENI_CMD_ABORT       (1u << 1)
++#define GENI_M_CMD_DONE_EN          (1u << 0)
++#define GENI_M_CMD_ABORT_EN         (1u << 5)
++#define GENI_S_CMD_DONE_EN          (1u << 0)
++#define GENI_S_CMD_ABORT_EN         (1u << 5)
++#define GENI_M_TX_FIFO_WATERMARK_EN (1u << 30)
++#define GENI_M_OPCODE_SHFT          27u
++#define GENI_UART_START_TX          (0x1u << GENI_M_OPCODE_SHFT) /* UART_START_TX = 1 */
++#define GENI_UART_START_READ        (0x1u << GENI_M_OPCODE_SHFT) /* UART_START_READ = 1 */
++#define GENI_FORCE_DEFAULT          (1u << 0)
++#define GENI_DMA_MODE_EN            (1u << 0)
++#define GENI_RX_FIFO_WC_MSK         0x01ffffffu /* GENMASK(24, 0) */
++#define GENI_RX_LAST                (1u << 31)
++#define GENI_RX_LAST_BYTE_VALID_SHFT 28u       /* GENMASK(30, 28) */
++#define GENI_BYTES_PER_FIFO_WORD    4u
++#define GENI_UART_CTS_MASK          (1u << 1)  /* SE_UART_TX_TRANS_CFG */
++#define GENI_UART_TX_PAR_EN         (1u << 0)
++#define GENI_UART_RX_PAR_EN         (1u << 4)  /* SE_UART_RX_TRANS_CFG */
++#define GENI_UART_BITS_PER_CHAR     8u
++
++/* Programmed values (geni_se_init / geni_se_config_packing). */
++#define GENI_TX_WATERMARK_LEVEL     2u   /* DEF_TX_WM */
++#define GENI_RX_WATERMARK_LEVEL     8u   /* DEF_FIFO_DEPTH_WORDS / 2 */
++#define GENI_RX_RFR_WATERMARK_LEVEL 14u  /* DEF_FIFO_DEPTH_WORDS - 2 */
++#define GENI_UART_RX_STALE_TICKS    160u /* DEFAULT_BITS_PER_CHAR * STALE_TIMEOUT */
++#define GENI_UART_CGC_DEFAULT       0x7fu /* DEFAULT_CGC_EN, GENMASK(6, 0) */
++#define GENI_UART_OUTPUT_DEFAULT    0x7fu /* DEFAULT_IO_OUTPUT_CTRL_MSK */
++/*
++ * geni_se_config_packing(8 bits per word, 4 bytes per FIFO word, LSB first)
++ * expands to these two vectors; UniXNU-sheng's QcaBluetooth header pins the
++ * same pair (G_TX_PACK0 0x4380e, G_TX_PACK1 0xc3e0e).
++ */
++#define GENI_PACK_CFG0              0x0004380eu
++#define GENI_PACK_CFG1              0x000c3e0eu
++
++/* Bounds. One byte at 115200 takes 87us; 20ms leaves room for a slower ABL. */
++#define GENI_UART_WATERMARK_TIMEOUT_US 2000u
++#define GENI_UART_DONE_TIMEOUT_US      20000u
++#define GENI_UART_ABORT_TIMEOUT_US     2000u
++#define GENI_TX_FAILURE_LIMIT          16u
++
++static geni_reg_t *geni_uart_base = NULL;
++static uint32_t geni_uart_rx_cached_bytes = 0;
++static unsigned int geni_uart_rx_cached_cnt = 0;
++static unsigned int geni_uart_tx_failure_streak = 0;
++static bool geni_uart_tx_disabled = false;
++
++static uint32_t
++geni_uart_read(uint32_t off)
++{
++	return ml_io_read32((uintptr_t)(geni_uart_base + off / 4));
++}
++
++static void
++geni_uart_write(uint32_t off, uint32_t val)
++{
++	ml_io_write32((uintptr_t)(geni_uart_base + off / 4), val);
++}
++
++/* The architectural counter is running long before the XNU timebase is set up. */
++static uint64_t
++geni_uart_counter(void)
++{
++	uint64_t value;
++	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(value));
++	return value;
++}
++
++static uint64_t
++geni_uart_counter_frequency(void)
++{
++	uint64_t value;
++	__asm__ volatile("isb\n\tmrs %0, cntfrq_el0" : "=r"(value));
++	return value;
++}
++
++/* Busy-wait on the counter, not on the UART bus. */
++static void
++geni_uart_delay_us(unsigned int usec)
++{
++	uint64_t frequency = geni_uart_counter_frequency();
++	uint64_t deadline;
++	if (frequency == 0) {
++		return;
++	}
++	deadline = geni_uart_counter() + (frequency / 1000000u) * usec;
++	while (geni_uart_counter() < deadline) {
++		;
++	}
++}
++
++/*
++ * Poll one status register until @mask equals @set, bounded by a wall-clock
++ * budget. Without a counter frequency the driver refuses to spin at all: a
++ * blind loop here is what stalls the whole machine.
++ */
++static bool
++geni_uart_poll(uint32_t off, uint32_t mask, bool set, unsigned int timeout_us)
++{
++	uint64_t frequency = geni_uart_counter_frequency();
++	uint64_t deadline;
++	if (frequency == 0) {
++		return false;
++	}
++	deadline = geni_uart_counter() + (frequency / 1000000u) * timeout_us;
++	for (;;) {
++		if (((geni_uart_read(off) & mask) != 0) == set) {
++			return true;
++		}
++		if (geni_uart_counter() >= deadline) {
++			return false;
++		}
++		geni_uart_delay_us(2);
++	}
++}
++
++static void
++geni_uart_note_failure(void)
++{
++	geni_uart_tx_failure_streak++;
++	if (geni_uart_tx_failure_streak >= GENI_TX_FAILURE_LIMIT) {
++		/* Drop the console rather than wedge the kprintf path every byte. */
++		geni_uart_tx_disabled = true;
++	}
++}
++
++/* Linux qcom_geni_serial_poll_tx_done() failure path. */
++static void
++geni_uart_abort_m_cmd(void)
++{
++	geni_uart_write(GENI_SE_GENI_M_CMD_CTRL_REG, GENI_M_GENI_CMD_ABORT);
++	(void)geni_uart_poll(GENI_SE_GENI_M_IRQ_STATUS, GENI_M_CMD_ABORT_EN, true,
++	    GENI_UART_ABORT_TIMEOUT_US);
++	geni_uart_write(GENI_SE_GENI_M_IRQ_CLEAR, GENI_M_CMD_DONE_EN | GENI_M_CMD_ABORT_EN);
++}
++
++/* Linux qcom_geni_serial_abort_rx(): reset the secondary sequencer. */
++static void
++geni_uart_abort_s_cmd(void)
++{
++	geni_uart_write(GENI_SE_GENI_S_CMD_CTRL_REG, GENI_S_GENI_CMD_ABORT);
++	(void)geni_uart_poll(GENI_SE_GENI_S_CMD_CTRL_REG, GENI_S_GENI_CMD_ABORT, false,
++	    GENI_UART_ABORT_TIMEOUT_US);
++	geni_uart_write(GENI_SE_GENI_S_IRQ_CLEAR, GENI_S_CMD_DONE_EN | GENI_S_CMD_ABORT_EN);
++	geni_uart_write(GENI_SE_GENI_FORCE_DEFAULT, GENI_FORCE_DEFAULT);
++}
++
++/* geni_se_setup_s_cmd(UART_START_READ, 0). Polled RX has no IRQ to re-arm it. */
++static void
++geni_uart_start_rx(void)
++{
++	geni_uart_write(GENI_SE_GENI_S_IRQ_CLEAR, geni_uart_read(GENI_SE_GENI_S_IRQ_STATUS));
++	geni_uart_write(GENI_SE_GENI_S_CMD0, GENI_UART_START_READ);
++}
++
++static void
++geni_uart_init(void)
++{
++	uint32_t cfg;
++
++	if (!geni_uart_base) {
++		return;
++	}
++
++	/* geni_se_io_init(): a clock-gated engine cannot be polled. */
++	geni_uart_write(GENI_SE_GENI_CGC_CTRL,
++	    geni_uart_read(GENI_SE_GENI_CGC_CTRL) | GENI_UART_CGC_DEFAULT);
++	geni_uart_write(GENI_SE_GENI_OUTPUT_CTRL, GENI_UART_OUTPUT_DEFAULT);
++	geni_uart_write(GENI_SE_GENI_FORCE_DEFAULT, GENI_FORCE_DEFAULT);
++
++	/* FIFO mode: clear the DMA mode bit and the vendor DMA interface enables. */
++	geni_uart_write(GENI_SE_GENI_DMA_MODE_EN,
++	    geni_uart_read(GENI_SE_GENI_DMA_MODE_EN) & ~GENI_DMA_MODE_EN);
++	geni_uart_write(GENI_SE_DMA_IF_EN, geni_uart_read(GENI_SE_DMA_IF_EN) & ~0x3u);
++
++	/*
++	 * Polled console: no interrupt source is enabled anywhere. SE_IRQ_EN only
++	 * gates the wiring to the interrupt controller (GeniSpi does the same in
++	 * its poll-only mode); the status registers stay readable.
++	 */
++	geni_uart_write(GENI_SE_GENI_M_IRQ_EN, 0);
++	geni_uart_write(GENI_SE_GENI_S_IRQ_EN, 0);
++	geni_uart_write(GENI_SE_DMA_TX_IRQ_EN, 0);
++	geni_uart_write(GENI_SE_DMA_RX_IRQ_EN, 0);
++	geni_uart_write(GENI_SE_GSI_EVENT_EN, 0);
++	geni_uart_write(GENI_SE_IRQ_EN, 0);
++
++	/* Drop the bootloader's completion state. */
++	geni_uart_write(GENI_SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
++	geni_uart_write(GENI_SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
++	geni_uart_write(GENI_SE_DMA_TX_IRQ_CLEAR, 0xffffffffu);
++	geni_uart_write(GENI_SE_DMA_RX_IRQ_CLEAR, 0xffffffffu);
++
++	/*
++	 * Make an unconditional reset of both sequencers, as the Linux early
++	 * console setup does: a command the bootloader left running keeps the
++	 * engine from accepting ours.
++	 */
++	if (geni_uart_read(GENI_SE_STATUS) & GENI_M_CMD_ACTIVE) {
++		geni_uart_abort_m_cmd();
++	}
++	geni_uart_abort_s_cmd();
++
++	/* Frame format: 8 data bits, 1 stop bit, no parity, CTS ignored. Baud and
++	 * the serial clock divider stay exactly as XBL programmed them. */
++	cfg = geni_uart_read(GENI_SE_UART_TX_TRANS_CFG);
++	geni_uart_write(GENI_SE_UART_TX_TRANS_CFG,
++	    (cfg | GENI_UART_CTS_MASK) & ~GENI_UART_TX_PAR_EN);
++	geni_uart_write(GENI_SE_UART_RX_TRANS_CFG,
++	    geni_uart_read(GENI_SE_UART_RX_TRANS_CFG) & ~GENI_UART_RX_PAR_EN);
++	geni_uart_write(GENI_SE_UART_TX_WORD_LEN, GENI_UART_BITS_PER_CHAR);
++	geni_uart_write(GENI_SE_UART_RX_WORD_LEN, GENI_UART_BITS_PER_CHAR);
++	geni_uart_write(GENI_SE_UART_TX_STOP_BIT, 0);
++
++	/* geni_se_config_packing(8 bits, 4 bytes per FIFO word, LSB first). */
++	geni_uart_write(GENI_SE_GENI_TX_PACK_CFG0, GENI_PACK_CFG0);
++	geni_uart_write(GENI_SE_GENI_TX_PACK_CFG1, GENI_PACK_CFG1);
++	geni_uart_write(GENI_SE_GENI_RX_PACK_CFG0, GENI_PACK_CFG0);
++	geni_uart_write(GENI_SE_GENI_RX_PACK_CFG1, GENI_PACK_CFG1);
++	geni_uart_write(GENI_SE_GENI_BYTE_GRAN, 0);
++
++	/* geni_se_init() watermarks, plus the RX stale timeout that turns a lone
++	 * typed character into a partially filled FIFO word (RX_LAST). */
++	geni_uart_write(GENI_SE_GENI_TX_WATERMARK, GENI_TX_WATERMARK_LEVEL);
++	geni_uart_write(GENI_SE_GENI_RX_WATERMARK, GENI_RX_WATERMARK_LEVEL);
++	geni_uart_write(GENI_SE_GENI_RX_RFR_WMARK, GENI_RX_RFR_WATERMARK_LEVEL);
++	geni_uart_write(GENI_SE_UART_RX_STALE_CNT, GENI_UART_RX_STALE_TICKS);
++
++	geni_uart_rx_cached_bytes = 0;
++	geni_uart_rx_cached_cnt = 0;
++	geni_uart_tx_failure_streak = 0;
++	geni_uart_tx_disabled = false;
++
++	geni_uart_start_rx();
++}
++
++/*
++ * pe_serial loops on transmit_ready() and only serial_poll()s in between, so a
++ * driver that reports "not ready" without an interrupt would hang the console
++ * forever. transmit_data() owns the bounded FIFO handshake instead.
++ */
++static unsigned int
++geni_uart_transmit_ready(void)
++{
++	return 1;
++}
++
++/* qcom_geni_serial_setup_tx() + qcom_geni_serial_poll_put_char(). */
++static void
++geni_uart_transmit_data(uint8_t c)
++{
++	if (!geni_uart_base || geni_uart_tx_disabled) {
++		return;
++	}
++
++	geni_uart_write(GENI_SE_GENI_TX_WATERMARK, GENI_TX_WATERMARK_LEVEL);
++	geni_uart_write(GENI_SE_UART_TX_TRANS_LEN, 1);
++	geni_uart_write(GENI_SE_GENI_M_CMD0, GENI_UART_START_TX);
++
++	if (!geni_uart_poll(GENI_SE_GENI_M_IRQ_STATUS, GENI_M_TX_FIFO_WATERMARK_EN, true,
++	    GENI_UART_WATERMARK_TIMEOUT_US)) {
++		geni_uart_abort_m_cmd();
++		geni_uart_note_failure();
++		return;
++	}
++
++	geni_uart_write(GENI_SE_GENI_TX_FIFOn, c);
++	geni_uart_write(GENI_SE_GENI_M_IRQ_CLEAR, GENI_M_TX_FIFO_WATERMARK_EN);
++
++	if (!geni_uart_poll(GENI_SE_GENI_M_IRQ_STATUS, GENI_M_CMD_DONE_EN, true,
++	    GENI_UART_DONE_TIMEOUT_US)) {
++		geni_uart_abort_m_cmd();
++		geni_uart_note_failure();
++		return;
++	}
++	geni_uart_write(GENI_SE_GENI_M_IRQ_CLEAR, GENI_M_CMD_DONE_EN);
++	geni_uart_tx_failure_streak = 0;
++}
++
++static unsigned int
++geni_uart_receive_ready(void)
++{
++	if (!geni_uart_base) {
++		return 0;
++	}
++	if (geni_uart_rx_cached_cnt > 0) {
++		return 1;
++	}
++	if ((geni_uart_read(GENI_SE_GENI_RX_FIFO_STATUS) & GENI_RX_FIFO_WC_MSK) != 0) {
++		return 1;
++	}
++	if ((geni_uart_read(GENI_SE_STATUS) & GENI_S_CMD_ACTIVE) == 0) {
++		geni_uart_start_rx();
++	}
++	return 0;
++}
++
++/* qcom_geni_serial_get_char(). */
++static uint8_t
++geni_uart_receive_data(void)
++{
++	if (!geni_uart_base) {
++		return 0xff;
++	}
++	if (geni_uart_rx_cached_cnt == 0) {
++		uint32_t status;
++		uint32_t word_cnt;
++
++		geni_uart_write(GENI_SE_GENI_M_IRQ_CLEAR, geni_uart_read(GENI_SE_GENI_M_IRQ_STATUS));
++		geni_uart_write(GENI_SE_GENI_S_IRQ_CLEAR, geni_uart_read(GENI_SE_GENI_S_IRQ_STATUS));
++
++		status = geni_uart_read(GENI_SE_GENI_RX_FIFO_STATUS);
++		word_cnt = status & GENI_RX_FIFO_WC_MSK;
++		if (word_cnt == 0) {
++			return 0xff;
++		}
++
++		geni_uart_rx_cached_bytes = geni_uart_read(GENI_SE_GENI_RX_FIFOn);
++		geni_uart_rx_cached_cnt = GENI_BYTES_PER_FIFO_WORD;
++		if ((word_cnt == 1) && (status & GENI_RX_LAST)) {
++			uint32_t valid = (status >> GENI_RX_LAST_BYTE_VALID_SHFT) & 0x7u;
++			/* A zero byte count means a full FIFO word, as in Linux. */
++			if ((valid > 0) && (valid <= GENI_BYTES_PER_FIFO_WORD)) {
++				geni_uart_rx_cached_cnt = valid;
++			}
++		}
++	}
++
++	if (geni_uart_rx_cached_cnt == 0) {
++		return 0xff;
++	}
++	geni_uart_rx_cached_cnt--;
++	uint8_t c = (uint8_t)(geni_uart_rx_cached_bytes & 0xffu);
++	geni_uart_rx_cached_bytes >>= 8;
++	return c;
++}
++
++MARK_AS_HIBERNATE_DATA_CONST_LATE
++static struct pe_serial_functions geni_uart_serial_functions =
++{
++	.init = geni_uart_init,
++	.transmit_ready = geni_uart_transmit_ready,
++	.transmit_data = geni_uart_transmit_data,
++	.receive_ready = geni_uart_receive_ready,
++	.receive_data = geni_uart_receive_data,
++	.device = SERIAL_GENI_UART
++};
++
++static void
++geni_uart_setup(const DeviceTreeNode *const devicetree_node)
++{
++	/*
++	 * The node carries the absolute GENI SE physical base (fuxi's debug UART
++	 * 0x0a9c000 sits below the 16 MiB arm-io window, so it cannot be exported
++	 * as a window-relative "reg"): read "unixnu,console-base" and map it
++	 * directly. Size is the fixed GENI SE register span (0x4000).
++	 */
++	const uint32_t *base_prop;
++	unsigned int base_size;
++	if (SecureDTGetProperty(devicetree_node, "unixnu,console-base", (const void **)&base_prop, &base_size) != kSuccess) {
++		panic("Unable to find the 'unixnu,console-base' property on the GENI UART devicetree node");
++	}
++	assert(base_size == sizeof(*base_prop));
++
++	geni_uart_base = (geni_reg_t *)ml_io_map((vm_offset_t)*base_prop, 0x4000);
++
++	// Register the GENI UART serial driver.
++	register_serial_functions(&geni_uart_serial_functions);
++}
++#endif /* GENI_UART */
+ /*****************************************************************************/
+ 
+ #ifdef APPLE_UART
+@@ -809,6 +1261,9 @@ static const struct {
+ #ifdef PL011_UART
+ 	{ .compatible = "arm,pl011", .setup = pl011_uart_setup },
+ #endif // PL011_UART
++#ifdef GENI_UART
++	{ .compatible = "qcom,geni-uart", .setup = geni_uart_setup },
++#endif // GENI_UART
+ };
+ 
+ /**
