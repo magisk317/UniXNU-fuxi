@@ -292,8 +292,12 @@ void buttonsThread(void *, wait_result_t) {
              * the digit now reads the vote's first-death return code
              * (verdict[2] bits 8..10: 1 NoDb, 2 Missing, 3 Corrupt,
              * 5 Argument, 6 dead layout). */
-            code |= (fuxi_qud_verdict[2] >> 8) & 7u;
-            if (fuxi_qud_verdict[1] != 0) code |= 8u;
+            /* fuxi(73r): dense first-death code in bits 0..2
+             * (raw 5->4, 6->5), mapok in bit 3 (mark 0x8000000).
+             * The fail bit retires: constant 1 on every pull-back. */
+            const unsigned rcv = (fuxi_qud_verdict[2] >> 8) & 7u;
+            code |= (rcv <= 3u) ? rcv : (rcv == 5u ? 4u : 5u);
+            if ((ladder & 0x8000000u) != 0) code |= 8u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
              * the landing time now: base + 10 s x code. */

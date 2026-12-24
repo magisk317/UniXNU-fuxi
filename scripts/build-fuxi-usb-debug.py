@@ -576,6 +576,7 @@ static int fuxi_rails_vote(void) {
     /* fuxi(73o): entry + window-health marks (spare verdict[6] bits
      * 24..26; the cold landing digit reads them). */
     FUXI_STEP(0x1000000u);
+    if (ok) FUXI_STEP(0x8000000u); /* fuxi(73r): mapok - both window maps non-null at entry */
     if (ok && *(const volatile uint32_t *)((uintptr_t)fuxi_cmdb_va + 4u) == QCOM_CMD_DB_MAGIC) FUXI_STEP(0x2000000u); /* fuxi(73p): library parity - magic is at db+4 */
     { const uint32_t fuxi_drv = fuxi_rsc_va ? *(const volatile uint32_t *)(uintptr_t)fuxi_rsc_va : 0u;
       if (ok && fuxi_drv && fuxi_drv != 0xffffffffu) FUXI_STEP(0x4000000u); }
