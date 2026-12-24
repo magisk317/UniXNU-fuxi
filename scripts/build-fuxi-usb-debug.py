@@ -648,9 +648,7 @@ static int fuxi_usb_power_on(void)
         '\n    /* fuxi(73d): electrical read-out, RAM-boot shape only (the\n'
         '     * cold ladder owns a cold boot\'s registers and the console\n'
         '     * is dead there anyway). */\n'
-        '    if (((__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE))\n'
-        '         & 0x10u) == 0)\n'
-        '        fuxi_cold_diag();')
+        '    fuxi_cold_diag();')
     dbg_text = dbg_text.replace(diag_anchor, diag_anchor + cold_diag_call, 1)
     dbg_src.write_text(dbg_text)
 

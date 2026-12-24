@@ -246,7 +246,8 @@ void buttonsThread(void *, wait_result_t) {
             if (!qudLinked) IOSleep(1000);
         }
         if (qudLinked) {
-            printf("[fuxi-buttons] QUD cold boot linked, ladder=0x%x\n", fuxi_qud_verdict[6]);
+            printf("[fuxi-buttons] QUD cold boot linked, ladder=0x%x gdscr-phy=0x%x gdscr-usb=0x%x\n",
+                   fuxi_qud_verdict[6], fuxi_qud_verdict[3], fuxi_qud_verdict[4]);
         } else {
             printf("[fuxi-buttons] QUD cold boot silent, ladder=0x%x err=%u: to fastboot\n",
                    fuxi_qud_verdict[6], fuxi_qud_verdict[1]);
