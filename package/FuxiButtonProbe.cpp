@@ -213,6 +213,17 @@ bool requestBootloader(const char *why) {
     }
 }
 
+// fuxi(73h): the same cell write as requestBootloader but WITHOUT the reset - a one-time ejection
+// seat armed early in every boot. Whatever reset follows (panic restart, trap, PMIC gesture,
+// watchdog), ABL consumes the seat and lands in fastboot instead of re-booting the same dead image.
+void armFastbootSeat(const char *why) {
+    br_found f;
+    int rc = br_find(&gArb, &f);
+    uint8_t before = 0, after = 0;
+    if (!rc) rc = br_set_bootloader(gObs.va, gChn.va, &gArb, f.apid, &before, &after);
+    printf("[fuxi-buttons] %s: fastboot seat cell 0x%02x -> 0x%02x rc=%d\n", why, before, after, rc);
+}
+
 // QUD control-channel REBOOT-FASTBOOT lands here through the board glue: the same SDAM-cell + reset
 // path as the stall and held-VolDown legs. Returns non-zero only when the cell write was impossible
 // (probe not armed yet), so the glue can fall back to the plain reset.
@@ -232,7 +243,10 @@ void buttonsThread(void *, wait_result_t) {
     if (!setup()) return;
     unsigned se = 0;
     gStallExit = PE_parse_boot_argn("stall-exit", &se, sizeof se) && se == 1;
-    if (gStallExit) printf("[fuxi-stall-exit] armed: snapshot trigger + vol-down hold 7s\n");
+    if (gStallExit) printf("[fuxi-buttons] armed: snapshot trigger + vol-down hold 7s\n");
+    /* fuxi(73h): arm the seat before anything below can hang - the pullback needs a live kernel
+     * and a healthy session only pays one fastboot stop at its next reset. */
+    armFastbootSeat("boot pre-arm");
     // fuxi(73c): a cold (power-button/ABL) boot that ran the QUD power-on
     // ladder but whose console never enumerated would leave the bench with
     // no channel at all. Land in fastboot by ourselves instead of waiting
