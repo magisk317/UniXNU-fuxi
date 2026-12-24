@@ -1172,7 +1172,7 @@ sbu_init(void)
 	g_sbu[SBU_UART_RX_STALE_CNT / 4] = SBU_RX_STALE_TICKS;
 	g_rx_cached_bytes = 0;
 	g_rx_cached_cnt = 0;
-	sbu_rx_arm();
+	/* fuxi(68) A: S engine stays unarmed (RX register surface zero). */
 }
 
 /* qcom_geni_serial_setup_tx() + qcom_geni_serial_poll_put_char(), TX subset. */
@@ -1279,6 +1279,14 @@ fuxi_uart_cmd_poll(void)
 {
 	char chunk[24];
 	int n = 0;
+	/* fuxi(68) A: RX OFF this round. No S-sequencer register is
+	 * touched here: the poller itself is the last standing suspect
+	 * for the t26/t28/t29 kernel-side global freezes (its unarmed
+	 * S-side pokes race the TX lock holder's M-sequencer). */
+	if (1) {
+		return;
+	}
+
 
 	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
 		chunk[n++] = (char)sbu_receive_data();
