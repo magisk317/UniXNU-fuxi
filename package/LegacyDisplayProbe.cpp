@@ -24,6 +24,7 @@ extern "C" {
 extern "C" unsigned int fuxi_qud_verdict[8];
 extern "C" void fuxi_sbu_log(const char *line);  // fuxi(64): SBU rack mirror sink (BootProcessProbe.c), fuse-bounded
 extern "C" void fuxi_uart_cmd_poll(void);        // fuxi(64): RX command channel drain + FXRB match (BootProcessProbe.c)
+extern "C" void fuxi_panic_hook_install(void);   // fuxi(67): chain panic-string TX onto the SBU mirror (BootProcessProbe.c)
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
@@ -704,6 +705,7 @@ static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
 // the [fx-hb] line every ~30 s distinguishes "kernel alive, scan dead" from total death.
 static void fuxiUartCmdThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-uart-cmd");
+    fuxi_panic_hook_install();  // earliest thread with a stable context; t<20s panics stay uncaptured
     IOSleep(5000);
     for (unsigned round = 0;; ++round) {
         fuxi_uart_cmd_poll();

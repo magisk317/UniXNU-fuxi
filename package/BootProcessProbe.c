@@ -528,11 +528,14 @@ scan_proc(proc_t p, void *arg)
 			fuxi_sbu_log("[fsc] peer-ok\n");
 			wr->prt_otype = (unsigned)port->ip_object.io_type;
 			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
+			fuxi_sbu_log("[fsc] ok-a\n");
 			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
 			wr->prt_srights = (unsigned)port->ip_srights;
 			wr->prt_sorights = (unsigned)port->ip_sorights;
+			fuxi_sbu_log("[fsc] ok-b\n");
 			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
 			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
+			fuxi_sbu_log("[fsc] ok-c\n");
 			wr->prt_kid = -1;
 			/* fuxi(65): the kmsg header peek is REMOVED. Knife-64 stage pulses
 			 * pinned the t26 kernel-wide death between peer-ok and ports-ok,
@@ -544,6 +547,7 @@ scan_proc(proc_t p, void *arg)
 			wr->prt_made = (int)port->ip_made_pid;
 #endif
 			wr->prt_tried = 1;
+			fuxi_sbu_log("[fsc] ok-d\n");
 			ip_mq_unlock(port);
 			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
 			fuxi_sbu_log("[fsc] ports-ok\n");
@@ -1303,4 +1307,57 @@ fuxi_uart_cmd_poll(void)
 			}
 		}
 	}
+}
+
+/*
+ * fuxi(67) panic capture. t26/t28 proved the recurring t~55-65s deaths are
+ * kernel-wide panics whose text has no output face on this board (no ADT
+ * serial node => no console sink). pexpert forwards every panic's formatted
+ * message through PE_arm_debug_panic_hook (writable in DEVELOPMENT kernels).
+ * Chain ours in front of it and TX the string over the SBU mirror: raw and
+ * LOCK-FREE on purpose - the panicking context may already hold the tx
+ * spinlock on another CPU; an interleaved line merely costs readability, a
+ * spin there would cost the message. Recursion is flagged off.
+ */
+static void (*g_prev_panic_hook)(const char *);
+static volatile int g_panic_tx_busy;
+
+static void
+sbu_tx_nolock(const char *s)
+{
+	if (g_sbu_state != 1) {
+		return;
+	}
+	for (; *s != '\0'; s++) {
+		sbu_putc((uint8_t)*s);
+	}
+}
+
+static void
+fuxi_panic_tx(const char *str)
+{
+	if (g_panic_tx_busy == 0) {
+		g_panic_tx_busy = 1;
+		sbu_tx_nolock("\n[fuxi-panic] ");
+		sbu_tx_nolock(str);
+		sbu_tx_nolock("\n");
+		g_panic_tx_busy = 0;
+	}
+	if (g_prev_panic_hook != NULL) {
+		g_prev_panic_hook(str);
+	}
+}
+
+void
+fuxi_panic_hook_install(void)
+{
+	static int done;
+
+	if (done) {
+		return;
+	}
+	done = 1;
+	g_prev_panic_hook = PE_arm_debug_panic_hook;
+	PE_arm_debug_panic_hook = fuxi_panic_tx;
+	fuxi_emit("[fsc] panic-hook installed\n");
 }
