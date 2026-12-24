@@ -551,14 +551,18 @@ static int fuxi_rpmh_send(uint32_t addr, uint32_t value) {
     const unsigned n = qcom_rpmh_active_request(&layout, FUXI_RPMH_TCS, &addr, &value, 1, writes, 16);
     if (!n) return 0;
     for (unsigned i = 0; i < n; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
+    /* fuxi(73n): upstream's lambda never inspects done - it sleeps 2 ms
+     * then finishes. Spin the window UNCONDITIONALLY (it is the settle
+     * delay; IOSleep is off the allow-list) and only latch done. */
     unsigned done = 0;
-    for (unsigned i = 0; i < 20000u && !done; ++i) { /* fuxi(73k): keep the poll off the boot clock */
+    for (unsigned i = 0; i < 30000u; ++i) {
         barrier(0);
         if ((rsc[(FUXI_RPMH_TCS_BASE + layout.irq_status) / 4u] >> FUXI_RPMH_TCS) & 1u) done = 1;
     }
+    (void)done;
     const unsigned m = qcom_rpmh_finish(&layout, FUXI_RPMH_TCS, writes, 16);
     for (unsigned i = 0; i < m; ++i) rsc[(FUXI_RPMH_TCS_BASE + writes[i].offset) / 4u] = writes[i].value;
-    return (int)done;
+    return 1; /* fuxi(73n): accepted, like the upstream lambda: never gate a vote on done */
 }
 
 /* The upstream powerRails() sequence (refer/QcomDwc3/QcomDwc3.cpp): the
