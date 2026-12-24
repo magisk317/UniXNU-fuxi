@@ -141,6 +141,16 @@ struct fuxi_watch_row {
 	int64_t prt_kid;         // msgh_id of first queued kmsg, read under ip_mq lock (-1 = none)
 	uint32_t prt_kbits;      // msgh_bits of that kmsg
 	uint32_t prt_ksz;        // msgh_size of that kmsg
+	/* fuxi(72b): lock-free black-hole naming (rdesc row gate) */
+	int rdesc_ok;            // parked dest resolved this scan without one lock
+	unsigned rdesc_name;     // the parked header dest name
+	unsigned rdesc_stype;    // io_type of the send-right port
+	uint64_t rdesc_send;     // send-right port object
+	uint64_t rdesc_dest;     // receiver port (ip_kobject/ip_destination union)
+	int rdesc_rpid;          // made_pid of the receiver port (MACH_ASSERT)
+	unsigned rdesc_rmsgcnt;  // imq_msgcount queued on the receiver port
+	uint64_t rdesc_rhead;    // receiver imq_messages head (0 = queue empty)
+	unsigned rdesc_streak;   // beats with this same parked dest
 	char fx[64];
 	int64_t main_trap;
 	uint64_t main_opt;
@@ -180,6 +190,88 @@ struct fuxi_snap_ctx {
 static struct fuxi_prev_thr gPrevThr[FUXI_PREV_SLOTS];
 static struct fuxi_snap_ctx gSnap;
 static uint32_t gSnapGen;
+
+/* fuxi(72b): park streaks live OUTSIDE gSnap. The 66b rdesc gate could
+ * never open: its streak rode in the watched row, which dies in the
+ * per-snapshot memset, so every streak died at 1 every beat. Not a
+ * missing black hole - a structurally dead gate. */
+static unsigned gParkDest[FUXI_WATCHED];
+static unsigned gParkStreak[FUXI_WATCHED];
+static unsigned gRdescBudget = 24; /* rows per boot: a lasting park keeps
+					* streaking; the first rounds are the whole story */
+
+static inline int
+fuxi_kptr_ok(const volatile void *p)
+{
+	uintptr_t v = (uintptr_t)p;
+
+	/* Kernel data lives in the high canonical half. Refuse null, poison
+	 * and any value whose top byte is not the kernel sign. */
+	return (v & 0xff00000000000000ull) == 0xff00000000000000ull &&
+	    v != 0xffffffffffffffffull;
+}
+
+/* fuxi(72b): name a parked send destination, lock-free. t32's blood
+ * account honoured line by line: no ipc_port_translate_send, no
+ * get_receiver_task, no ip_mq lock, no task lock, no vm_map chase of a
+ * frozen owner. ipc_entry_lookup is the kernel's own lock-free table
+ * read (generation and type gated, ipc_entry.c); everything after is a
+ * bare field chase in the style XNU itself uses: ipc_port.c reads
+ * port->ip_receiver->is_task plainly (the XNU_PTRAUTH_SIGNED_PTR
+ * annotations compile away without kernel safety checks - proven safe
+ * by this very kernel booting), and a send-right's ip_kobject union
+ * member IS the destination (receiver) port. Gate: the same non-zero
+ * header dest on two consecutive scans = a park, not a flight. */
+static void
+fuxi_rdesc_parked(struct fuxi_watch_row *wr, unsigned wslot,
+    ipc_space_t space, mach_port_name_t name)
+{
+	if (name != 0 && gParkDest[wslot] == name) {
+		gParkStreak[wslot]++;
+	} else {
+		gParkDest[wslot] = name;
+		gParkStreak[wslot] = (name != 0) ? 1 : 0;
+	}
+	if (name == 0 || gParkStreak[wslot] < 2 || gRdescBudget == 0) {
+		return;
+	}
+
+	ipc_entry_t entry = ipc_entry_lookup(space, name);
+	if (entry == IE_NULL ||
+	    (IE_BITS_TYPE(entry->ie_bits) & MACH_PORT_TYPE_SEND) == 0) {
+		return;
+	}
+	ipc_port_t send = entry->ie_port;
+	if (!fuxi_kptr_ok(send)) {
+		return;
+	}
+
+	wr->rdesc_ok = 1;
+	wr->rdesc_name = name;
+	wr->rdesc_streak = gParkStreak[wslot];
+	wr->rdesc_send = (uint64_t)(uintptr_t)send;
+	wr->rdesc_stype = send->ip_object.io_type;
+	gRdescBudget--;
+
+	ipc_port_t recv = (ipc_port_t)(uintptr_t)FUXI_STRIP_DATA(send->ip_kobject);
+	if (fuxi_kptr_ok(recv)) {
+		wr->rdesc_dest = (uint64_t)(uintptr_t)recv;
+		wr->rdesc_rmsgcnt = (unsigned)recv->ip_messages.imq_msgcount;
+		wr->rdesc_rhead =
+		    (uint64_t)(uintptr_t)recv->ip_messages.imq_messages.head;
+	}
+
+	/* Owner naming: this kernel carries MACH_ASSERT (the 55g prt rows
+	 * printed real made= values), so the receiver port's ip_made_pid
+	 * names the creator - for a receiver, the owning process. pid to
+	 * name is crosswalked offline on the [fuxi-top] tables; proc_name()
+	 * here would take proc list locks proc_iterate already holds. */
+#if MACH_ASSERT
+	if (fuxi_kptr_ok(recv)) {
+		wr->rdesc_rpid = (int)recv->ip_made_pid;
+	}
+#endif
+}
 static unsigned gSnapBusy;
 
 static uint64_t
@@ -352,6 +444,15 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_kid = -1;
 		wr->prt_kbits = 0;
 		wr->prt_ksz = 0;
+		wr->rdesc_ok = 0;
+		wr->rdesc_name = 0;
+		wr->rdesc_stype = 0;
+		wr->rdesc_send = 0;
+		wr->rdesc_dest = 0;
+		wr->rdesc_rpid = -1;
+		wr->rdesc_rmsgcnt = 0;
+		wr->rdesc_rhead = 0;
+		wr->rdesc_streak = 0;
 	} else {
 		wr = NULL;
 	}
@@ -484,6 +585,15 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_kid = -1;
 		wr->prt_kbits = 0;
 		wr->prt_ksz = 0;
+		wr->rdesc_ok = 0;
+		wr->rdesc_name = 0;
+		wr->rdesc_stype = 0;
+		wr->rdesc_send = 0;
+		wr->rdesc_dest = 0;
+		wr->rdesc_rpid = -1;
+		wr->rdesc_rmsgcnt = 0;
+		wr->rdesc_rhead = 0;
+		wr->rdesc_streak = 0;
 	}
 	/* fuxi(71): dest-port witness REMOVED. t32 scan died inside
 	 * ipc_port_translate_send() on lsd's parked name 0x2b0b - the ip_lock
@@ -532,7 +642,10 @@ scan_proc(proc_t p, void *arg)
 				wr->msg_src = h.local;
 				/* fuxi(71): msg-dest translate_send REMOVED (same
 				 * lock-deref disease; t31 survived it only by lottery).
-				 * msg_peer_pid stays -1; the rpc line itself survives. */
+				 * msg_peer_pid stays -1; the rpc line itself survives.
+				 * fuxi(72b): the naming reunion runs lock-free below. */
+				fuxi_rdesc_parked(wr, (unsigned)widx, space,
+				    (mach_port_name_t)h.dest);
 			}
 			else {
 				wr->msg_size = 0;
@@ -735,6 +848,15 @@ fuxi_stall_diag_tick(unsigned sec)
 					                        w->prt_made, w->main_xr,
 					                        w->prt_kid, (unsigned)w->prt_kbits, w->prt_ksz);
 					fuxi_emit(pb);
+				}
+				if (w->rdesc_ok) {
+					char db[224];
+					snprintf(db, sizeof(db), "[fuxi-ui]   %s[%d] rdesc name=0x%x streak=%u stype=%u send=0x%llx recv=0x%llx rmc=%u rhead=0x%llx made=%d\n",
+					    kWatchedProcs[i], w->pid, w->rdesc_name,
+					    w->rdesc_streak, w->rdesc_stype, w->rdesc_send,
+					    w->rdesc_dest, w->rdesc_rmsgcnt, w->rdesc_rhead,
+					    w->rdesc_rpid);
+					fuxi_emit(db);
 				}
 			}
 		}
