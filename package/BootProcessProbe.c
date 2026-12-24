@@ -282,39 +282,13 @@ extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src_addr, v
 static void
 fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 {
-	proc_t p = proc_find(pid);
-	if (!p) {
-		return;
-	}
-	task_t task = proc_task(p);
-	vm_map_t map = task ? get_task_map_reference(task) : NULL;
-	if (map) {
-		char line[400];
-		char sb[64];
-		snprintf(sb, sizeof(sb), "[fsc] stk p=%d walk\n", pid);
-		fuxi_sbu_log(sb);
-		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
-		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
-			uint64_t frame[2] = {0, 0};
-			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
-				break;
-			}
-			const uint64_t ret = FUXI_STRIP_PC(frame[1]);
-			if (!ret) {
-				break;
-			}
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llx", (unsigned long long)ret);
-			if (frame[0] <= fp) {
-				break;
-			}
-			fp = frame[0];
-		}
-		printf("%s\n", line);
-		fuxi_sbu_log(line);
-		fuxi_sbu_log("\n");
-		vm_map_deallocate(map);
-	}
-	proc_rele(p);
+	/* fuxi(71): per-frame vm_map_read_user walk REMOVED. t31 scan died
+	 * right after the "stk p=1 walk" pulse - frame reads into launchd's
+	 * frozen vm_map (map lock held by the parked owner). Rows keep every
+	 * kernel-side field; only the user stack line goes away. */
+	(void)name;
+	(void)pid;
+	(void)fp;
 }
 
 static int
@@ -511,93 +485,12 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_kbits = 0;
 		wr->prt_ksz = 0;
 	}
-	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
-		char xb[48];
-		snprintf(xb, sizeof(xb), "[fsc] p=%d xlate 0x%x\n", wr->pid, wr->main_dest_port);
-		fuxi_emit(xb);
-		ipc_port_t port = IP_NULL;
-		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
-		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
-		wr->xr_streak = (xr == KERN_SUCCESS) ? 0 : wr->xr_streak + 1;
-		if (xr == KERN_SUCCESS) {
-			if (ip_in_space(port, ipc_space_kernel)) {
-				wr->main_peer_pid = 0;
-			} else {
-				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
-			}
-			fuxi_sbu_log("[fsc] peer-ok\n");
-			wr->prt_otype = (unsigned)port->ip_object.io_type;
-			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
-			fuxi_sbu_log("[fsc] ok-a\n");
-			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
-			wr->prt_srights = (unsigned)port->ip_srights;
-			wr->prt_sorights = (unsigned)port->ip_sorights;
-			fuxi_sbu_log("[fsc] ok-b\n");
-			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
-			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
-			fuxi_sbu_log("[fsc] ok-c\n");
-			wr->prt_kid = -1;
-			/* fuxi(65): the kmsg header peek is REMOVED. Knife-64 stage pulses
-			 * pinned the t26 kernel-wide death between peer-ok and ports-ok,
-			 * and this is the only statement in that window dereferencing a
-			 * pointer that the port object itself does not own (the queue head
-			 * of iconservicesagent's dead receiver queue). Single-variable
-			 * acquittal trial: witness lines keep their shape, kid stays -1. */
-#if MACH_ASSERT
-			wr->prt_made = (int)port->ip_made_pid;
-#endif
-			wr->prt_tried = 1;
-			fuxi_sbu_log("[fsc] ok-d\n");
-			ip_mq_unlock(port);
-			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
-			fuxi_sbu_log("[fsc] ports-ok\n");
-		} else if (wr->xr_streak >= 3) {
-			/* fuxi(66): dest translate has now failed >=3 consecutive scans
-			 * (t27: launchd dp=0x6788b xr=15 for 300s+). Name the right: mirror
-			 * the kernel's OWN ipc_entry_lookup validity proofs - table_get is
-			 * bounds-checked, then generation and type must match the name.
-			 * No space lock (this scanner is lock-free throughout), but the
-			 * streak gate keeps us OFF live churning spaces mid right-teardown:
-			 * only a frozen hang scene reaches 3. Port fields are the proven
-			 * safe set only - kmsg derefs are NEVER re-added. */
-			ipc_entry_table_t tbl = is_active_table(space);
-			ipc_entry_t ent = (tbl != NULL) ?
-			    ipc_entry_table_get(tbl, MACH_PORT_INDEX(wr->main_dest_port)) : NULL;
-			char rb[192];
-			if (ent != NULL &&
-			    IE_BITS_TYPE(ent->ie_bits) != MACH_PORT_TYPE_NONE &&
-			    IE_BITS_GEN(ent->ie_bits) == MACH_PORT_GEN(wr->main_dest_port)) {
-				unsigned rtype = (unsigned)(IE_BITS_TYPE(ent->ie_bits) >> 16);
-				ipc_port_t dp = ent->ie_port;
-				if ((rtype & ~(unsigned)(MACH_PORT_TYPE_SEND |
-				      MACH_PORT_TYPE_RECEIVE | MACH_PORT_TYPE_SEND_ONCE |
-				      MACH_PORT_TYPE_DEAD_NAME)) == 0 &&
-				    dp != IP_NULL) {
-					snprintf(rb, sizeof(rb),
-					    "[fsc] rdesc n=0x%x bits=0x%x type=0x%x ur=%u otype=%u "
-					    "sr=%u sor=%u mc=%u recv=%llx\n",
-					    wr->main_dest_port, (unsigned)ent->ie_bits, rtype,
-					    (unsigned)IE_BITS_UREFS(ent->ie_bits),
-					    (unsigned)dp->ip_object.io_type,
-					    (unsigned)dp->ip_srights, (unsigned)dp->ip_sorights,
-					    (unsigned)dp->ip_messages.imq_msgcount,
-					    (unsigned long long)FUXI_STRIP_DATA(dp->ip_receiver));
-					fuxi_emit(rb);
-				} else {
-					snprintf(rb, sizeof(rb),
-					    "[fsc] rdesc n=0x%x bits=0x%x type=0x%x port=%s\n",
-					    wr->main_dest_port, (unsigned)ent->ie_bits, rtype,
-					    (dp == IP_NULL) ? "null" : "set");
-					fuxi_emit(rb);
-				}
-			} else {
-				snprintf(rb, sizeof(rb),
-				    "[fsc] rdesc-absent n=0x%x xr=%d streak=%u\n",
-				    wr->main_dest_port, (int)xr, wr->xr_streak);
-				fuxi_emit(rb);
-			}
-		}
-	}
+	/* fuxi(71): dest-port witness REMOVED. t32 scan died inside
+	 * ipc_port_translate_send() on lsd's parked name 0x2b0b - the ip_lock
+	 * of the very port its owner parked on, taken while proc_iterate held
+	 * the proc list lock. rdesc never fired once in 7 rounds; the prt
+	 * field set rode on this translate's success path and goes with it.
+	 * 55e discipline: never lock-deref a port a frozen task owns. */
 	if (wr) {
 		wr->msg_rc = -2;   /* header read not attempted this scan */
 		wr->msg_bits = 0;
@@ -637,19 +530,9 @@ scan_proc(proc_t p, void *arg)
 				wr->msg_id = h.id;
 				wr->msg_dest = h.dest;
 				wr->msg_src = h.local;
-				if (h.dest != 0) {
-					ipc_port_t port = IP_NULL;
-
-					if (ipc_port_translate_send(space, (unsigned)h.dest, &port) == KERN_SUCCESS) {
-						if (ip_in_space(port, ipc_space_kernel)) {
-							wr->msg_peer_pid = 0;
-						} else {
-							wr->msg_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
-						}
-						ip_mq_unlock(port);
-						ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
-					}
-				}
+				/* fuxi(71): msg-dest translate_send REMOVED (same
+				 * lock-deref disease; t31 survived it only by lottery).
+				 * msg_peer_pid stays -1; the rpc line itself survives. */
 			}
 			else {
 				wr->msg_size = 0;
