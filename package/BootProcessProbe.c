@@ -34,6 +34,47 @@ extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc
 extern uint64_t recount_thread_time_mach(struct thread *thread);
 extern void fuxi_stall_exit_request(const char *why);  // FuxiButtonProbe.cpp, stall-exit=1
 
+/*
+ * uart command channel: the host's PL2303 TX rides the same GENI engine as the
+ * console; fuxi_geni_rx_poll (pe_serial.o, fuxi-geni-serial-console.patch)
+ * drains the RX FIFO. A received line whose tail reads "FXRB" hands the device
+ * back to fastboot through the stall-exit leg (PMIC SDAM cell + PSCI reset).
+ * Echoes are lifetime-capped; the scan is not.
+ */
+extern int fuxi_geni_rx_poll(char *out, int max);
+
+static char g_uart_rx_line[64];
+static unsigned g_uart_rx_len;
+static unsigned g_uart_rx_echoes;
+
+static void
+fuxi_uart_cmd_poll(void)
+{
+	char chunk[24];
+	int n = fuxi_geni_rx_poll(chunk, (int)sizeof(chunk));
+
+	for (int i = 0; i < n; i++) {
+		char c = chunk[i];
+		if (c == '\r' || c == '\n') {
+			if (g_uart_rx_len && g_uart_rx_echoes < 16) {
+				g_uart_rx_echoes++;
+				printf("[uart-rx] %.*s\n", (int)g_uart_rx_len, g_uart_rx_line);
+			}
+			g_uart_rx_len = 0;
+			continue;
+		}
+		if (c >= 0x20 && c < 0x7f && g_uart_rx_len < sizeof(g_uart_rx_line)) {
+			g_uart_rx_line[g_uart_rx_len++] = c;
+		}
+	}
+
+	if (g_uart_rx_len >= 4 &&
+	    memcmp(g_uart_rx_line + g_uart_rx_len - 4, "FXRB", 4) == 0) {
+		printf("[uart-rx] FXRB: handing device back to fastboot\n");
+		fuxi_stall_exit_request("uart-fxrb");
+	}
+}
+
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
 #define PROC_NOWAITTRANS (1U << 2)
@@ -457,6 +498,7 @@ void fuxi_stall_diag_tick(unsigned sec);
 void
 fuxi_stall_diag_tick(unsigned sec)
 {
+	fuxi_uart_cmd_poll();
 	if (__atomic_exchange_n(&gSnapBusy, 1, __ATOMIC_ACQUIRE)) {
 		return;
 	}

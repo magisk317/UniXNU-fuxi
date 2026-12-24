@@ -92,7 +92,7 @@ diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
-@@ -199,6 +199,458 @@ MARK_AS_HIBERNATE_DATA static vm_offset_t dockchannel_uart_base = 0;
+@@ -199,6 +199,476 @@ MARK_AS_HIBERNATE_DATA static vm_offset_t dockchannel_uart_base = 0;
  static volatile pl011_registers_t *pl011_registers = NULL;
  #endif /* PL011_UART */
  
@@ -515,6 +515,24 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
 +	return c;
 +}
 +
++/*
++ * fuxi: uart command-channel poll. Drains up to @max received bytes into @out
++ * and returns the count. Shares the cached FIFO word with receive_data() so a
++ * concurrent console reader cannot tear a FIFO word; receive_ready() re-arms
++ * the UART_START_READ command when the sequencer went idle. Non-static:
++ * package/BootProcessProbe.c polls it on every stall-diag tick and hands the
++ * device back to fastboot when a received line ends with "FXRB".
++ */
++int
++fuxi_geni_rx_poll(char *out, int max)
++{
++	int n = 0;
++	while (n < max && geni_uart_receive_ready()) {
++		out[n++] = (char)geni_uart_receive_data();
++	}
++	return n;
++}
++
 +MARK_AS_HIBERNATE_DATA_CONST_LATE
 +static struct pe_serial_functions geni_uart_serial_functions =
 +{
@@ -551,7 +569,7 @@ diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
  /*****************************************************************************/
  
  #ifdef APPLE_UART
-@@ -809,6 +1261,9 @@ static const struct {
+@@ -809,6 +1279,9 @@ static const struct {
  #ifdef PL011_UART
  	{ .compatible = "arm,pl011", .setup = pl011_uart_setup },
  #endif // PL011_UART
