@@ -360,6 +360,7 @@ static int fuxi_repeater_init(void)
     volatile uint32_t *cnfg = (volatile uint32_t *)(uintptr_t)fuxi_spmi_cnfg_va;
     volatile uint32_t *obsmap, *chnmap;
     uint32_t count, i, apid = 0xffffffffu, owner, status = 0;
+    if (!fuxi_spmi_core_va || !fuxi_spmi_cnfg_va) return 0;
     barrier(0); count = core[0x4 / 4] & 0x7ffu; barrier(0);
     for (i = 0; i < count && i < 1024u; i++) {
         uint32_t map;
@@ -386,7 +387,12 @@ static int fuxi_repeater_init(void)
     if (!fuxi_spmi_write(0xe8u, 0u)) return 0;
     if (!fuxi_spmi_write(0xedu, 0u)) return 0;
     delay_us(0, 50);
-    if (!fuxi_spmi_read(0x08u, &status)) return 0;
+    /* knife 73c: eusb2_repeater polls its status; match the patience. */
+    for (i = 0; i < 20u; i++) {
+        if (!fuxi_spmi_read(0x08u, &status)) break;
+        if (status & 0x80u) break;
+        delay_us(0, 1000);
+    }
     fuxi_qud_verdict[7] = status | (apid << 16);
     if (!(status & 0x80u)) return 0;                /* repeater not up */
     FUXI_STEP(0x800000u);
@@ -447,8 +453,9 @@ static int fuxi_usb_power_on(void)
     fuxi_bcr_toggle(FUXI_BCR_QUSB2PHY, 150);
     /* bringUp order: the repeater comes up before PHY init; the PHY's
      * 19.2 MHz and the D+/D- path ride on the PMIC repeater. */
-    if (!fuxi_spmi_core_va || !fuxi_spmi_cnfg_va) return 0;
-    if (!fuxi_repeater_init()) return 0;
+    /* knife 73c: a silent PMIC must not skip the PHY release and the
+     * core glue; verdict[6] shows whether the repeater came up. */
+    (void)fuxi_repeater_init();
     FUXI_STEP(0x10000u);
     fuxi_eusb2_init();
     delay_us(0, 1000);
@@ -484,7 +491,8 @@ static int fuxi_usb_power_on(void)
      * entered/returned with its result in bits 24..31, 0x100000 init
      * reached the qualified bring-up, 0x200000 core glue (UTMI pipe,
      * VBUS override, GCTL device), 0x400000 repeater channels mapped,
-     * 0x800000 repeater status up (verdict[7] = PMIC status | apid<<16). */
+     * 0x800000 repeater status up (verdict[7] = PMIC status | apid<<16),
+     * 0x4 host link established (dwc3_ready). */
     fuxi_tcsr_va = ml_io_map((vm_offset_t)FUXI_TCSR_BASE, 0x1000u);
     fuxi_eusb2_va = ml_io_map((vm_offset_t)FUXI_EUSB2_BASE, 0x200u);
     fuxi_spmi_core_va = ml_io_map((vm_offset_t)FUXI_SPMI_CORE, 0x3000u);
@@ -537,12 +545,16 @@ static int fuxi_usb_power_on(void)
     }
     FUXI_STEP(0x100000u);
 '''
-    for anchor in (helper_anchor, map_anchor, refuse_anchor):
+    ready_anchor = 'if (dwc3_ready(native.core)) break;'
+    for anchor in (helper_anchor, map_anchor, refuse_anchor, ready_anchor):
         if dbg_text.count(anchor) != 1:
             raise SystemExit(f'QcomXnuUsbDebug.c fuxi-recovery anchor not unique in {dbg_src}')
     dbg_text = dbg_text.replace(helper_anchor, helpers + helper_anchor, 1)
     dbg_text = dbg_text.replace(map_anchor, map_anchor + refclk_op, 1)
     dbg_text = dbg_text.replace(refuse_anchor, refuse_op, 1)
+    dbg_text = dbg_text.replace(
+        ready_anchor,
+        'if (dwc3_ready(native.core)) { FUXI_STEP(0x4u); break; }', 1)
     dbg_src.write_text(dbg_text)
 
     defines = [

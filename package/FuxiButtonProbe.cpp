@@ -27,6 +27,7 @@ extern "C" void fuxi_wifi_display_power(bool on);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
+extern "C" unsigned int fuxi_qud_verdict[8];
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
@@ -232,6 +233,26 @@ void buttonsThread(void *, wait_result_t) {
     unsigned se = 0;
     gStallExit = PE_parse_boot_argn("stall-exit", &se, sizeof se) && se == 1;
     if (gStallExit) printf("[fuxi-stall-exit] armed: snapshot trigger + vol-down hold 7s\n");
+    // fuxi(73c): a cold (power-button/ABL) boot that ran the QUD power-on
+    // ladder but whose console never enumerated would leave the bench with
+    // no channel at all. Land in fastboot by ourselves instead of waiting
+    // for a held key: ladder bit 0x10 in verdict[6] says "cold shape",
+    // bit 0x4 says the DWC3 host link came up. RAM boots and Android slot
+    // A never set 0x10, so only the cold experiment shape triggers.
+    if (__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE) & 0x10u) {
+        bool qudLinked = false;
+        for (unsigned i = 0; i < 90 && !qudLinked; ++i) {
+            qudLinked = (__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE) & 0x4u) != 0;
+            if (!qudLinked) IOSleep(1000);
+        }
+        if (qudLinked) {
+            printf("[fuxi-buttons] QUD cold boot linked, ladder=0x%x\n", fuxi_qud_verdict[6]);
+        } else {
+            printf("[fuxi-buttons] QUD cold boot silent, ladder=0x%x err=%u: to fastboot\n",
+                   fuxi_qud_verdict[6], fuxi_qud_verdict[1]);
+            requestBootloader("fuxi-qud-cold-fail");
+        }
+    }
     uint32_t seen = gEvents, last = 0;
     uint64_t lastPressNs[4] = {};
     uint64_t lastReleaseNs[4] = {};
