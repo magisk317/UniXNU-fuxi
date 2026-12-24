@@ -885,9 +885,10 @@ static int fuxi_usb_power_on(void)
 '''
     ready_anchor = 'if (dwc3_ready(native.core)) break;'
     reconnect_anchor = '    usb_diag_polling = 1;\n'
+    exit_anchor = '    if (usb_diag_enabled && native.status.phase == QCOM_USB_DEBUG_REFUSED)\n        diag_reset(12u + 4u * native.status.error);\n'
     diag_anchor = ('        (void)backlog_write(banner, sizeof(banner) - 1);\n    }')
     for anchor in (helper_anchor, map_anchor, refuse_anchor, ready_anchor,
-                   diag_anchor, reconnect_anchor):
+                   diag_anchor, reconnect_anchor, exit_anchor):
         if dbg_text.count(anchor) != 1:
             raise SystemExit(f'QcomXnuUsbDebug.c fuxi-recovery anchor not unique in {dbg_src}')
     dbg_text = dbg_text.replace(helper_anchor, helpers + helper_anchor, 1)
@@ -904,6 +905,8 @@ static int fuxi_usb_power_on(void)
         '     * is dead there anyway). */\n'
         '    fuxi_cold_diag();')
     dbg_text = dbg_text.replace(diag_anchor, diag_anchor + cold_diag_call, 1)
+    exit_op = '\n    /* fuxi(76): init-exit truth on SBU. t75: Q74 lines rang, the Q75\n     * reconnect block downstream of usb_diag_polling never spoke - the\n     * cold init fails between maps and enumeration. The mirror copies\n     * status.error into verdict[1] on every return, but the probe digit\n     * only read bits 8..11, so the actual code hid below. These nine\n     * words are RAM-only reads (dwc3_failure_state latches, no MMIO;\n     * verdict[6] is the mirror-immune ladder); they name the exact\n     * fail() site. Self-gated by fuxi_sbu_log; shift-only hex. */\n    {\n        extern void fuxi_sbu_log(const char *);\n        static const char *f76_lab[9] = {\n            "ph=", "err=", "qc=", "dom=", "dsg=", "dm=", "lad=",\n            "dwf=", "dwe="\n        };\n        unsigned f76w[9];\n        unsigned sh76;\n        int j76;\n        char fl76[2];\n        int32_t f76_failed = -110;\n        uint32_t f76_levt = 0xBADBADu;\n\n        if (native.core) dwc3_failure_state(native.core, &f76_failed,\n                                            &f76_levt);\n        f76w[0] = (unsigned)native.status.phase;\n        f76w[1] = (unsigned)native.status.error;\n        f76w[2] = (unsigned)native.status.qcom_result;\n        f76w[3] = (unsigned)native.status.domain_result;\n        f76w[4] = (unsigned)native.status.domain_stage;\n        f76w[5] = (unsigned)native.status.dma_mode;\n        f76w[6] = __atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE);\n        f76w[7] = (unsigned)f76_failed;\n        f76w[8] = f76_levt;\n        fuxi_sbu_log("Q76 out ");\n        for (j76 = 0; j76 < 9; j76++) {\n            const char *c76;\n            for (c76 = f76_lab[j76]; *c76 != \'\\0\'; c76++) {\n                fl76[0] = *c76; fl76[1] = \'\\0\';\n                fuxi_sbu_log(fl76);\n            }\n            for (sh76 = 32u; sh76 > 0u; sh76 -= 4u) {\n                fl76[0] = "0123456789abcdef"[(f76w[j76] >> (sh76 - 4u)) & 0xFu];\n                fl76[1] = \'\\0\'; fuxi_sbu_log(fl76);\n            }\n            fuxi_sbu_log("\\n");\n        }\n        fuxi_sbu_log("\\n");\n    }\n'
+    dbg_text = dbg_text.replace(exit_anchor, exit_op + exit_anchor, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
