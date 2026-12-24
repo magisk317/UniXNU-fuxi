@@ -422,6 +422,93 @@ static void fuxi_core_glue(void)
     barrier(0); *gctl = (v & ~(3u << 12)) | (2u << 12); barrier(0);
     FUXI_STEP(0x200000u);
 }
+/* knife 73d (2026-12-24): RAM-boot read-out of everything the cold
+ * power-on ladder depends on, printed through the console backlog. Bare
+ * reads and one SPMI read transaction on a free channel; no writes. */
+static unsigned int fuxi_fmt_hex(char *buf, unsigned int cap,
+                                 const char *key, uint32_t value)
+{
+    static const char hexd[] = "0123456789abcdef";
+    unsigned int n = 0, i;
+    while (*key && n + 1 < cap) buf[n++] = *key++;
+    for (i = 0; i < 8u; i++) buf[n++] = hexd[(value >> (28u - 4u * i)) & 0xfu];
+    if (n + 2 <= cap) { buf[n++] = 13; buf[n++] = 10; }
+    return n;
+}
+static void fuxi_reg_line(char *buf, unsigned int cap, const char *key,
+                          vm_offset_t base, uint32_t off)
+{
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)(base + off);
+    uint32_t v;
+    barrier(0); v = *p; barrier(0);
+    backlog_write(buf, fuxi_fmt_hex(buf, cap, key, v));
+}
+static void fuxi_eusb2_dump(char *buf, unsigned int cap)
+{
+    static const uint16_t offs[] = {0x08,0x3c,0x50,0x54,0x58,0x60,0x64,0x68,
+                                    0x6c,0x70,0x78,0x7c,0x94,0x98,0xb8,0x130};
+    unsigned int i;
+    if (!fuxi_eusb2_va) {
+        backlog_write(buf, fuxi_fmt_hex(buf, cap, "QUD-DIAG phy-unmapped", 0u));
+        return;
+    }
+    for (i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
+        char key[24];
+        unsigned int k = 0;
+        const char *pre = "QUD-DIAG phy 0x";
+        while (*pre) key[k++] = *pre++;
+        key[k++] = "0123456789abcdef"[(offs[i] >> 4) & 0xfu];
+        key[k++] = "0123456789abcdef"[offs[i] & 0xfu];
+        key[k++] = '='; key[k++] = 0;
+        fuxi_reg_line(buf, cap, key, fuxi_eusb2_va, offs[i]);
+    }
+}
+static uint32_t fuxi_spmi_diag(void)
+{
+    volatile uint32_t *core = (volatile uint32_t *)(uintptr_t)fuxi_spmi_core_va;
+    volatile uint32_t *cnfg = (volatile uint32_t *)(uintptr_t)fuxi_spmi_cnfg_va;
+    volatile uint32_t *obsmap;
+    uint32_t count, i, apid = 0xffffffffu, status = 0;
+    char buf[64];
+    if (!fuxi_spmi_core_va || !fuxi_spmi_cnfg_va) return 0xdead0001u;
+    barrier(0); count = core[0x4 / 4] & 0x7ffu; barrier(0);
+    for (i = 0; i < count && i < 1024u; i++) {
+        uint32_t map, owner;
+        barrier(0); map = core[(0x2000u + 4u * i) / 4]; barrier(0);
+        if (((map >> 8) & 0xfffu) != 0x7fdu) continue;
+        barrier(0); owner = cnfg[i] & 7u; barrier(0);
+        if (apid == 0xffffffffu || owner == 0u) apid = i;
+    }
+    backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG apid ", apid));
+    if (apid == 0xffffffffu) return 0xdead0002u;
+    obsmap = (volatile uint32_t *)(uintptr_t)
+        ml_io_map((vm_offset_t)FUXI_SPMI_OBS, 0x20u * (apid + 1u));
+    if (!obsmap) return 0xdead0003u;
+    fuxi_spmi_obs = obsmap + apid * (0x20u / 4u);
+    if (!fuxi_spmi_read(0x08u, &status)) return 0xdead0004u;
+    backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG rpt-status ", status));
+    return status;
+}
+static void fuxi_cold_diag(void)
+{
+    char buf[80];
+    uint32_t v;
+    if (!fuxi_tcsr_va) {
+        backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG tcsr-unmapped", 0u));
+        return;
+    }
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gdscr-phy ", native.gcc_va, FUXI_GDSCR_PHY);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gdscr-usb ", native.gcc_va, FUXI_GDSCR_USB30);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG tcsr-118 ", fuxi_tcsr_va, 0x118u);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG gctl ", native.usb_va, 0xc110u);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG pipe-8 ", native.usb_va, 0xf8808u);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG hs-10 ", native.usb_va, 0xf8810u);
+    fuxi_reg_line(buf, sizeof buf, "QUD-DIAG ss-30 ", native.usb_va, 0xf8830u);
+    fuxi_eusb2_dump(buf, sizeof buf);
+    (void)fuxi_spmi_diag();
+    barrier(0); v = fuxi_qud_verdict[6]; barrier(0);
+    backlog_write(buf, fuxi_fmt_hex(buf, sizeof buf, "QUD-DIAG ladder ", v));
+}
 static int fuxi_usb_power_on(void)
 {
     if (!fuxi_tcsr_va) return 0;
@@ -546,7 +633,9 @@ static int fuxi_usb_power_on(void)
     FUXI_STEP(0x100000u);
 '''
     ready_anchor = 'if (dwc3_ready(native.core)) break;'
-    for anchor in (helper_anchor, map_anchor, refuse_anchor, ready_anchor):
+    diag_anchor = ('        (void)backlog_write(banner, sizeof(banner) - 1);\n    }')
+    for anchor in (helper_anchor, map_anchor, refuse_anchor, ready_anchor,
+                   diag_anchor):
         if dbg_text.count(anchor) != 1:
             raise SystemExit(f'QcomXnuUsbDebug.c fuxi-recovery anchor not unique in {dbg_src}')
     dbg_text = dbg_text.replace(helper_anchor, helpers + helper_anchor, 1)
@@ -555,6 +644,14 @@ static int fuxi_usb_power_on(void)
     dbg_text = dbg_text.replace(
         ready_anchor,
         'if (dwc3_ready(native.core)) { FUXI_STEP(0x4u); break; }', 1)
+    cold_diag_call = (
+        '\n    /* fuxi(73d): electrical read-out, RAM-boot shape only (the\n'
+        '     * cold ladder owns a cold boot\'s registers and the console\n'
+        '     * is dead there anyway). */\n'
+        '    if (((__atomic_load_n(&fuxi_qud_verdict[6], __ATOMIC_ACQUIRE))\n'
+        '         & 0x10u) == 0)\n'
+        '        fuxi_cold_diag();')
+    dbg_text = dbg_text.replace(diag_anchor, diag_anchor + cold_diag_call, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
