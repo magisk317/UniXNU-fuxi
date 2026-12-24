@@ -656,33 +656,15 @@ static void fuxiLogIokitBusy(unsigned sec, bool &quietReported) {
     }
     quietReported = false;
     char line[384];
-    int at = snprintf(line, sizeof(line), "[fuxi-iokit t=%us] busy=%u aes=%d(reg=%u kat=%u):",
-                      sec, (unsigned)busy, sheng_software_aes_state,
-                      native_aes_registered, native_aes_kat_status);
-    unsigned shown = 0;
-    if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
-        while (OSObject *object = it->getNextObject()) {
-            IOService *service = OSDynamicCast(IOService, object);
-            if (!service || !service->getBusyState()) continue;
-            bool busyChild = false;
-            if (OSIterator *children = service->getChildIterator(gIOServicePlane)) {
-                while (OSObject *child = children->getNextObject()) {
-                    IOService *c = OSDynamicCast(IOService, child);
-                    if (c && c->getBusyState()) { busyChild = true; break; }
-                }
-                children->release();
-            }
-            if (busyChild) continue;
-            if (at < (int)sizeof(line) - 2) {
-                at += snprintf(line + at, sizeof(line) - at, " %s(%s,%u,%c)",
-                               service->getName(), service->getMetaClass()->getClassName(),
-                               (unsigned)service->getBusyState(),
-                               (service->getState() & kIOServiceMatchedState) ? 'm' : '-');
-            }
-            if (++shown >= 8) break;
-        }
-        it->release();
-    }
+    snprintf(line, sizeof(line), "[fuxi-iokit t=%us] busy=%u aes=%d(reg=%u kat=%u)",
+             sec, (unsigned)busy, sheng_software_aes_state,
+             native_aes_registered, native_aes_kat_status);
+    /* fuxi(70): the recursive registry walk is REMOVED (causal test).
+     * t28/t29/t30 last words were the pre-iokit-pulse position and t31
+     * localized the stall-diag wedge inside fuxiLogIokitBusy at r=2 with
+     * a demonstrably alive kernel; the recursive iterateOver holds the
+     * registry lock across a full plane walk right in the kext-matching
+     * storm window. Root busy count above is all this report needs. */
     printf("%s\n", line);
 }
 
