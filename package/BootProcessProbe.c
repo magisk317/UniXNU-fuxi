@@ -521,6 +521,7 @@ scan_proc(proc_t p, void *arg)
 #endif
 			wr->prt_tried = 1;
 			ip_mq_unlock(port);
+			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
 		}
 	}
 	if (wr) {
@@ -570,6 +571,7 @@ scan_proc(proc_t p, void *arg)
 							wr->msg_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
 						}
 						ip_mq_unlock(port);
+						ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
 					}
 				}
 			}
