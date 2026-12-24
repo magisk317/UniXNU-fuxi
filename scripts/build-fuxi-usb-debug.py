@@ -884,9 +884,10 @@ static int fuxi_usb_power_on(void)
     FUXI_STEP(0x100000u);
 '''
     ready_anchor = 'if (dwc3_ready(native.core)) break;'
+    reconnect_anchor = '    usb_diag_polling = 1;\n'
     diag_anchor = ('        (void)backlog_write(banner, sizeof(banner) - 1);\n    }')
     for anchor in (helper_anchor, map_anchor, refuse_anchor, ready_anchor,
-                   diag_anchor):
+                   diag_anchor, reconnect_anchor):
         if dbg_text.count(anchor) != 1:
             raise SystemExit(f'QcomXnuUsbDebug.c fuxi-recovery anchor not unique in {dbg_src}')
     dbg_text = dbg_text.replace(helper_anchor, helpers + helper_anchor, 1)
@@ -895,6 +896,8 @@ static int fuxi_usb_power_on(void)
     dbg_text = dbg_text.replace(
         ready_anchor,
         'if (dwc3_ready(native.core)) { FUXI_STEP(0x4u); break; }', 1)
+    dbg_text = dbg_text.replace(reconnect_anchor, reconnect_anchor +
+                                 '\n    /* fuxi(75): cold-inherit reconnect. ABL HLOS hand-off never presents\n     * USB, so a cold boot\'s RUN_STOP assert may carry no disconnect->\n     * connect edge for the host: it cannot enumerate what it never saw\n     * connect. Re-run the RAM-boot bring-up recipe verbatim (stop halts\n     * with DEVCTRLHLT; init re-does CSFTRST + DEVTEN/DALEPENA + EPs;\n     * start re-asserts RUN_STOP), snapshot the core state before, and\n     * stream all of it on the fuxi-sbu-gated SBU mirror. Words are\n     * 8-hex shift-only (sh -= 4u): a mul here would pull a ubsan runtime\n     * import and trip the archive-19 gate (74b lesson). This sits on the\n     * experiment branch only; the 5 s enumeration window below runs\n     * against the re-started core. */\n    {\n        extern void fuxi_sbu_log(const char *);\n        struct dwc3_snapshot s75;\n        static const char *f75_lab[4] = {"dsts=", "lrev=", "fail=", "dcfg="};\n        unsigned f75w[4];\n        unsigned sh75;\n        int i75, r75;\n        char fl75[2];\n\n        dwc3_snapshot(native.core, &s75);\n        f75w[0] = s75.dsts;\n        f75w[1] = s75.last_event;\n        f75w[2] = (unsigned)s75.failed;\n        f75w[3] = s75.dcfg;\n        fuxi_sbu_log("Q75 pre ");\n        for (i75 = 0; i75 < 4; i75++) {\n            const char *c75;\n            for (c75 = f75_lab[i75]; *c75 != \'\\\\0\'; c75++) {\n                fl75[0] = *c75; fl75[1] = \'\\\\0\';\n                fuxi_sbu_log(fl75);\n            }\n            for (sh75 = 32u; sh75 > 0u; sh75 -= 4u) {\n                fl75[0] = "0123456789abcdef"[(f75w[i75] >> (sh75 - 4u)) & 0xFu];\n                fl75[1] = \'\\\\0\'; fuxi_sbu_log(fl75);\n            }\n            fuxi_sbu_log(" ");\n        }\n        fuxi_sbu_log("\\\\n");\n        r75 = dwc3_stop(native.core);\n        fuxi_sbu_log("Q75 stop rc=");\n        for (sh75 = 32u; sh75 > 0u; sh75 -= 4u) {\n            fl75[0] = "0123456789abcdef"[(((unsigned)r75) >> (sh75 - 4u)) & 0xFu];\n            fl75[1] = \'\\\\0\'; fuxi_sbu_log(fl75);\n        }\n        fuxi_sbu_log("\\\\n");\n        delay_us(0, 50000);\n        r75 = dwc3_init(usb_context, sizeof(usb_context), &platform, &identity,\n                        usb_dma, native.status.dma_iova, sizeof(usb_dma));\n        if (!r75) r75 = dwc3_start(native.core);\n        fuxi_sbu_log("Q75 restart rc=");\n        for (sh75 = 32u; sh75 > 0u; sh75 -= 4u) {\n            fl75[0] = "0123456789abcdef"[(((unsigned)r75) >> (sh75 - 4u)) & 0xFu];\n            fl75[1] = \'\\\\0\'; fuxi_sbu_log(fl75);\n        }\n        fuxi_sbu_log("\\\\n");\n    }\n', 1)
     cold_diag_call = (
         '\n    /* fuxi(73d): electrical read-out, RAM-boot shape only (the\n'
         '     * cold ladder owns a cold boot\'s registers and the console\n'

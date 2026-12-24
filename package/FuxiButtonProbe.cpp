@@ -304,7 +304,12 @@ void buttonsThread(void *, wait_result_t) {
              * bits 8..11): eusb2, spmi-core, rsc, cmdb. Cold-clean word
              * (mirror worker never runs on refused boots); RAM reads of
              * verdict[1] are the status mirror - decode cold only. */
-            code |= (fuxi_qud_verdict[1] >> 8) & 0xFu;
+            /* fuxi(75): digit RETIRED - the mirror worker rewrites
+             * verdict[1] with status.error on every completed init
+             * (t70 final proof: Q74 wires show the map block ran and
+             * every window alive, yet the probe still read 0). The
+             * landing pins at 142 s; the SBU stream carries truth. */
+            code |= 0u;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
              * the landing time now: base + 10 s x code. */
