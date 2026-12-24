@@ -46,6 +46,9 @@ ALLOWED_IMPORTS = {
     # Fuxi board wiring: the SDAM reboot-reason cell leg defined by
     # FuxiButtonProbe.cpp; the board glue routes REBOOT-FASTBOOT (mode==1) there.
     '_fuxi_request_bootloader',
+    # fuxi(74): the SBU TX mirror sink defined by BootProcessProbe.c (same
+    # kernel image, self-gated on fuxi-sbu=1), like the two above.
+    '_fuxi_sbu_log',
 }
 
 REQUIRED_EXPORTS = {
@@ -724,6 +727,94 @@ static int fuxi_usb_power_on(void)
     if (fuxi_spmi_core_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x200u, __ATOMIC_RELEASE);
     if (fuxi_rsc_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x400u, __ATOMIC_RELEASE);
     if (fuxi_cmdb_va) __atomic_fetch_or(&fuxi_qud_verdict[1], 0x800u, __ATOMIC_RELEASE);
+    /* fuxi(74): stream the map story on the SBU mirror. fuxi_sbu_log
+     * lives in BootProcessProbe (same kernel image; the extern-C link is
+     * proven by LegacyDisplayProbe) and self-gates on fuxi-sbu=1 - a
+     * no-op on boards without the arg. Its lazy init maps the SE at
+     * 0x0a9c000 FROM THIS CONTEXT: lines on the wire while the six
+     * module VAs read NULL = the map death is context/address-bound, not
+     * a global ml_io_map failure. ctrlA maps the page above the only
+     * proven survivor (tcsr 0x01fd5000). No printf anywhere: this module
+     * may run before PE_init_kprintf. The 73w marker block above latched
+     * first-pass truth; the retries below may ADOPT a window (diagnostic
+     * doubling as the repair probe). */
+    {
+        extern void fuxi_sbu_log(const char *);
+        static const char *f74_nm[7] = {
+            "tcsr", "eusb2", "spmico", "spmicn", "rsc", "cmdb", "ctrlo"
+        };
+        vm_offset_t f74_va[7];
+        unsigned f74_pa[7];
+        unsigned f74_rr;
+        unsigned sh;
+        char fl[2];
+        int i;
+
+        f74_va[0] = fuxi_tcsr_va;
+        f74_va[1] = fuxi_eusb2_va;
+        f74_va[2] = fuxi_spmi_core_va;
+        f74_va[3] = fuxi_spmi_cnfg_va;
+        f74_va[4] = fuxi_rsc_va;
+        f74_va[5] = fuxi_cmdb_va;
+        f74_pa[0] = (unsigned)FUXI_TCSR_BASE;
+        f74_pa[1] = (unsigned)FUXI_EUSB2_BASE;
+        f74_pa[2] = (unsigned)FUXI_SPMI_CORE;
+        f74_pa[3] = (unsigned)FUXI_SPMI_CNFG;
+        f74_pa[4] = (unsigned)FUXI_RSC_BASE;
+        f74_pa[5] = (unsigned)FUXI_CMDB_BASE;
+        f74_pa[6] = (unsigned)FUXI_TCSR_BASE + 0x1000u;
+        f74_va[6] = ml_io_map((vm_offset_t)f74_pa[6], 0x1000u);
+        fuxi_sbu_log("Q74 enter\\n");
+        for (i = 0; i < 7; i++) {
+            const char *s;
+            for (s = f74_nm[i]; *s != '\\0'; s++) {
+                fl[0] = *s; fl[1] = '\\0';
+                fuxi_sbu_log(fl);
+            }
+            fl[0] = ' '; fl[1] = '\\0'; fuxi_sbu_log(fl);
+            for (sh = 32u; sh > 0u; sh -= 4u) {
+                fl[0] = "0123456789abcdef"
+                    [(f74_pa[i] >> (sh - 4u)) & 0xFu];
+                fl[1] = '\\0'; fuxi_sbu_log(fl);
+            }
+            fl[0] = ' '; fl[1] = '\\0'; fuxi_sbu_log(fl);
+            for (sh = 64u; sh > 0u; sh -= 4u) {
+                fl[0] = "0123456789abcdef"
+                    [(((unsigned long long)f74_va[i]) >> (sh - 4u)) &
+                     0xFull];
+                fl[1] = '\\0'; fuxi_sbu_log(fl);
+            }
+            fuxi_sbu_log("\\n");
+        }
+        f74_rr = 0;
+        if (!fuxi_eusb2_va) {
+            fuxi_eusb2_va = ml_io_map((vm_offset_t)FUXI_EUSB2_BASE, 0x200u);
+            if (!fuxi_eusb2_va) f74_rr |= 1u;
+        }
+        if (!fuxi_spmi_core_va) {
+            fuxi_spmi_core_va = ml_io_map((vm_offset_t)FUXI_SPMI_CORE, 0x3000u);
+            if (!fuxi_spmi_core_va) f74_rr |= 2u;
+        }
+        if (!fuxi_spmi_cnfg_va) {
+            fuxi_spmi_cnfg_va = ml_io_map((vm_offset_t)FUXI_SPMI_CNFG, 0x2000u);
+            if (!fuxi_spmi_cnfg_va) f74_rr |= 4u;
+        }
+        if (!fuxi_rsc_va) {
+            fuxi_rsc_va = ml_io_map((vm_offset_t)FUXI_RSC_BASE, 0x10000u);
+            if (!fuxi_rsc_va) f74_rr |= 8u;
+        }
+        if (!fuxi_cmdb_va) {
+            fuxi_cmdb_va = ml_io_map((vm_offset_t)FUXI_CMDB_BASE,
+                FUXI_CMDB_BYTES);
+            if (!fuxi_cmdb_va) f74_rr |= 0x10u;
+        }
+        fuxi_sbu_log("Q74 retry-dead=0x");
+        for (sh = 16u; sh > 0u; sh -= 4u) {
+            fl[0] = "0123456789abcdef"[(f74_rr >> (sh - 4u)) & 0xFu];
+            fl[1] = '\\0'; fuxi_sbu_log(fl);
+        }
+        fuxi_sbu_log("\\n");
+    }
     if (fuxi_tcsr_va) {
         uint32_t fuxi_refclk = fuxi_tcsr_read(0x118);
         FUXI_STEP(0x1u);
