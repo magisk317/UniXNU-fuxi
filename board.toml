@@ -198,7 +198,9 @@ kernel_args = [
   "gpu-addon=1",
   # "usb=1",  # swapped out for the QUD debug console boot (single DWC3 owner); restore when usbmux is wanted (run9 boot.img kept as boot.img.run9)
   "qcom-usb-debug=1",
-  "qcom-usb-ctl=1",
+  # "qcom-usb-ctl=1" dropped: the designated byte-gate sacrifice (50z final rule),
+  # room for the SBU mirror gate; QUD telemetry (qcom-usb-debug) is untouched
+  "fuxi-sbu=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",

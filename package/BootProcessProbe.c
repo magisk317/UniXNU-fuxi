@@ -38,6 +38,7 @@ extern void proc_name(int pid, char *buf, int size);
 extern void proc_iterate(unsigned, int (*)(proc_t, void *), void *, int (*)(proc_t, void *), void *);
 extern uint64_t recount_thread_time_mach(struct thread *thread);
 extern void fuxi_stall_exit_request(const char *why);  // FuxiButtonProbe.cpp, stall-exit=1
+void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 
 #define PROC_RETURNED 0
 #define PROC_ALLPROCLIST (1U << 0)
@@ -608,15 +609,26 @@ fuxi_stall_diag_tick(unsigned sec)
 	printf("[fsc] gen=%u iterate\n", gSnap.gen);
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
-	printf("\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
-	    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
+	{
+		char ln[96];
+
+		snprintf(ln, sizeof(ln), "\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
+		    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
+		printf("%s", ln);
+		fuxi_sbu_log(ln);
+	}
 
 	/* stall-exit=1: a boot this stuck never recovers (a healthy boot runs ~100 procs by t=35s), so after twelve
 	 * stuck snapshots hand the device back to fastboot: FuxiButtonProbe writes the PMIC reboot-reason cell and
 	 * PSCI-resets. The 60 s floor and ten-proc ceiling keep a slow-but-live boot out of the trigger. */
 	if (sec >= 60 && gSnap.procs_seen < 10) {
 		if (++g_stuck_snaps == 12) {
-			printf("[fuxi-stall-exit] procs=%u stuck for %u snapshots at t=%us\n", gSnap.procs_seen, g_stuck_snaps, sec);
+			char ln[96];
+
+			snprintf(ln, sizeof(ln), "[fuxi-stall-exit] procs=%u stuck for %u snapshots at t=%us\n",
+			    gSnap.procs_seen, g_stuck_snaps, sec);
+			printf("%s", ln);
+			fuxi_sbu_log(ln);
 			fuxi_stall_exit_request("launchd stall");
 		}
 	} else {
@@ -638,9 +650,13 @@ fuxi_stall_diag_tick(unsigned sec)
 	int sb_on_post = sb->present && sb->fp_bytes >= (32ull << 20); /* trap-v4: fp-only. 51c: 37 min screen-off deep idle held fp=101MB flat with thr at floor 19 vs the old 16 threshold - thread margin thin, resident memory huge */
 	if (sec >= 300 && !sb_on_post) {
 		if (++g_plateau_snaps == 12) {
-			printf("[fuxi-stall-exit] SpringBoard not on post for %u snapshots at t=%us (present=%d fp=%lluMB thr=%u procs=%u)\n",
+			char ln[160];
+
+			snprintf(ln, sizeof(ln), "[fuxi-stall-exit] SpringBoard not on post for %u snapshots at t=%us (present=%d fp=%lluMB thr=%u procs=%u)\n",
 			    g_plateau_snaps, sec, sb->present, (unsigned long long)(sb->fp_bytes >> 20),
 			    sb->threads, gSnap.procs_seen);
+			printf("%s", ln);
+			fuxi_sbu_log(ln);
 			fuxi_stall_exit_request("boot plateau");
 		}
 	} else {
@@ -703,6 +719,13 @@ fuxi_stall_diag_tick(unsigned sec)
 		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
+		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
+			char ln[80];
+
+			snprintf(ln, sizeof(ln), "[fuxi-sbu-ui] SpringBoard[%d] fp=%lluMB thr=%u run=%u\n",
+			    w->pid, (unsigned long long)(w->fp_bytes >> 20), w->threads, w->running);
+			fuxi_sbu_log(ln);
+		}
 		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
 		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.
 		if (w->fx[0]) {
@@ -765,4 +788,245 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 
 	__atomic_store_n(&gSnapBusy, 0, __ATOMIC_RELEASE);
+}
+
+/* ---- SBU mirror (54a): TX the probe's own lines onto the SM8550 debug GENI
+ * UART (qup_uart@a9c000), the engine XBL/ABL program at 115200-8-N-1 and route
+ * to the Type-C SBU lines. This deliberately avoids the 2a772ea route: no ADT
+ * node, no pexpert serial-device key, no pe_serial registration -
+ * archive/fuxi-knife-50z proved that pack hangs launchd's open of /dev/console.
+ * The register map, the qcom_geni_serial_poll_put_char() TX sequence, the
+ * CNTPCT-bounded waits and the 16-strike disarm come verbatim from the proven
+ * geni-uart console driver (the 2a772ea patch), reduced to TX-only: the S
+ * sequencer is reset but RX is never programmed, so no interrupt or reader can
+ * ever depend on this engine. Gate: fuxi-sbu=1.
+ */
+#define SBU_SE_BASE            0x0a9c000u
+#define SBU_MAP_SIZE           0x4000u
+#define SBU_FORCE_DEFAULT      0x020u
+#define SBU_OUTPUT_CTRL        0x024u
+#define SBU_CGC_CTRL           0x028u
+#define SBU_STATUS             0x040u
+#define SBU_BYTE_GRAN          0x254u
+#define SBU_DMA_MODE_EN        0x258u
+#define SBU_TX_TRANS_CFG       0x25cu
+#define SBU_TX_PACK_CFG0       0x260u
+#define SBU_TX_PACK_CFG1       0x264u
+#define SBU_TX_WORD_LEN        0x268u
+#define SBU_TX_STOP_BIT        0x26cu
+#define SBU_TX_TRANS_LEN       0x270u
+#define SBU_M_CMD0             0x600u
+#define SBU_M_CMD_CTRL         0x604u
+#define SBU_M_IRQ_STATUS       0x610u
+#define SBU_M_IRQ_EN           0x614u
+#define SBU_M_IRQ_CLEAR        0x618u
+#define SBU_S_CMD_CTRL         0x634u
+#define SBU_S_IRQ_CLEAR        0x648u
+#define SBU_TX_FIFO            0x700u
+#define SBU_TX_WATERMARK       0x80cu
+#define SBU_DMA_TX_IRQ_CLEAR   0xc44u
+#define SBU_DMA_TX_IRQ_EN      0xc48u
+#define SBU_DMA_RX_IRQ_CLEAR   0xd44u
+#define SBU_DMA_RX_IRQ_EN      0xd48u
+#define SBU_GSI_EVENT_EN       0xe18u
+#define SBU_IRQ_EN             0xe1cu
+#define SBU_DMA_IF_EN          0x2004u
+#define SBU_M_ACTIVE           (1u << 0)
+#define SBU_M_ABORT            (1u << 1)
+#define SBU_M_DONE             (1u << 0)
+#define SBU_M_ABORT_EV         (1u << 5)
+#define SBU_M_TX_WM_EV         (1u << 30)
+#define SBU_S_ACTIVE           (1u << 12)
+#define SBU_S_ABORT            (1u << 1)
+#define SBU_S_DONE_EV          (1u << 0)
+#define SBU_S_ABORT_EV         (1u << 5)
+#define SBU_START_TX           (0x1u << 27)
+#define SBU_FORCE_DEF_BIT      (1u << 0)
+#define SBU_DMA_MODE_BIT       (1u << 0)
+#define SBU_CTS_IGNORE         (1u << 1)
+#define SBU_PAR_EN             (1u << 0)
+#define SBU_CGC_DEFAULT        0x7fu
+#define SBU_OUTPUT_DEFAULT     0x7fu
+#define SBU_PACK_CFG0_VAL      0x0004380eu
+#define SBU_PACK_CFG1_VAL      0x000c3e0eu
+#define SBU_WM_LEVEL           2u
+#define SBU_WM_TIMEOUT_US      2000u
+#define SBU_DONE_TIMEOUT_US    20000u
+#define SBU_ABORT_TIMEOUT_US   2000u
+#define SBU_STRIKE_LIMIT       16u
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+static volatile uint32_t *g_sbu;
+static int g_sbu_state;    /* 0 not yet checked, 1 TX live, 2 disabled */
+static unsigned g_sbu_strikes;
+
+static uint64_t
+sbu_counter(void)
+{
+	uint64_t v;
+
+	__asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(v));
+	return v;
+}
+
+static void
+sbu_delay_us(unsigned usec)
+{
+	uint64_t freq;
+	uint64_t deadline;
+
+	__asm__ volatile("isb\n\tmrs %0, cntfrq_el0" : "=r"(freq));
+	if (freq == 0) {
+		return;
+	}
+	deadline = sbu_counter() + (freq / 1000000u) * usec;
+	while (sbu_counter() < deadline) {
+		;
+	}
+}
+
+/* Busy-wait on the architectural counter, never on an MMIO loop count. */
+static int
+sbu_poll(uint32_t off, uint32_t mask, unsigned timeout_us)
+{
+	uint64_t freq;
+	uint64_t deadline;
+
+	__asm__ volatile("isb\n\tmrs %0, cntfrq_el0" : "=r"(freq));
+	if (freq == 0) {
+		return 0;
+	}
+	deadline = sbu_counter() + (freq / 1000000u) * timeout_us;
+	for (;;) {
+		if ((g_sbu[off / 4] & mask) != 0) {
+			return 1;
+		}
+		if (sbu_counter() >= deadline) {
+			return 0;
+		}
+		sbu_delay_us(2);
+	}
+}
+
+static void
+sbu_abort_m(void)
+{
+	g_sbu[SBU_M_CMD_CTRL / 4] = SBU_M_ABORT;
+	(void)sbu_poll(SBU_M_IRQ_STATUS, SBU_M_ABORT_EV, SBU_ABORT_TIMEOUT_US);
+	g_sbu[SBU_M_IRQ_CLEAR / 4] = SBU_M_DONE | SBU_M_ABORT_EV;
+}
+
+static void
+sbu_abort_s(void)
+{
+	g_sbu[SBU_S_CMD_CTRL / 4] = SBU_S_ABORT;
+	for (int i = 0; i < 64; i++) {
+		if ((g_sbu[SBU_S_CMD_CTRL / 4] & SBU_S_ABORT) == 0) {
+			break;
+		}
+		sbu_delay_us(2);
+	}
+	g_sbu[SBU_S_IRQ_CLEAR / 4] = SBU_S_DONE_EV | SBU_S_ABORT_EV;
+	g_sbu[SBU_FORCE_DEFAULT / 4] = SBU_FORCE_DEF_BIT;
+}
+
+static void
+sbu_init(void)
+{
+	uint32_t cfg;
+
+	/* geni_se_io_init(): a clock-gated engine cannot be polled. */
+	g_sbu[SBU_CGC_CTRL / 4] = g_sbu[SBU_CGC_CTRL / 4] | SBU_CGC_DEFAULT;
+	g_sbu[SBU_OUTPUT_CTRL / 4] = SBU_OUTPUT_DEFAULT;
+	g_sbu[SBU_FORCE_DEFAULT / 4] = SBU_FORCE_DEF_BIT;
+
+	/* FIFO mode: no DMA mode, no vendor DMA interface, no interrupts. */
+	g_sbu[SBU_DMA_MODE_EN / 4] = g_sbu[SBU_DMA_MODE_EN / 4] & ~SBU_DMA_MODE_BIT;
+	g_sbu[SBU_DMA_IF_EN / 4] = g_sbu[SBU_DMA_IF_EN / 4] & ~3u;
+	g_sbu[SBU_M_IRQ_EN / 4] = 0;
+	g_sbu[SBU_DMA_TX_IRQ_EN / 4] = 0;
+	g_sbu[SBU_DMA_RX_IRQ_EN / 4] = 0;
+	g_sbu[SBU_GSI_EVENT_EN / 4] = 0;
+	g_sbu[SBU_IRQ_EN / 4] = 0;
+	g_sbu[SBU_M_IRQ_CLEAR / 4] = 0xffffffffu;
+	g_sbu[SBU_S_IRQ_CLEAR / 4] = 0xffffffffu;
+	g_sbu[SBU_DMA_TX_IRQ_CLEAR / 4] = 0xffffffffu;
+	g_sbu[SBU_DMA_RX_IRQ_CLEAR / 4] = 0xffffffffu;
+
+	/* Unconditional sequencer reset, as the Linux early console setup does. */
+	if (g_sbu[SBU_STATUS / 4] & SBU_M_ACTIVE) {
+		sbu_abort_m();
+	}
+	sbu_abort_s();
+
+	/* 8-N-1, CTS ignored; baud and the serial divider stay as ABL left them. */
+	cfg = g_sbu[SBU_TX_TRANS_CFG / 4];
+	g_sbu[SBU_TX_TRANS_CFG / 4] = (cfg | SBU_CTS_IGNORE) & ~SBU_PAR_EN;
+	g_sbu[SBU_TX_WORD_LEN / 4] = 8;
+	g_sbu[SBU_TX_STOP_BIT / 4] = 0;
+	g_sbu[SBU_TX_PACK_CFG0 / 4] = SBU_PACK_CFG0_VAL;
+	g_sbu[SBU_TX_PACK_CFG1 / 4] = SBU_PACK_CFG1_VAL;
+	g_sbu[SBU_BYTE_GRAN / 4] = 0;
+	g_sbu[SBU_TX_WATERMARK / 4] = SBU_WM_LEVEL;
+}
+
+/* qcom_geni_serial_setup_tx() + qcom_geni_serial_poll_put_char(), TX subset. */
+static void
+sbu_putc(uint8_t c)
+{
+	g_sbu[SBU_TX_WATERMARK / 4] = SBU_WM_LEVEL;
+	g_sbu[SBU_TX_TRANS_LEN / 4] = 1;
+	g_sbu[SBU_M_CMD0 / 4] = SBU_START_TX;
+
+	if (!sbu_poll(SBU_M_IRQ_STATUS, SBU_M_TX_WM_EV, SBU_WM_TIMEOUT_US)) {
+		sbu_abort_m();
+		g_sbu_strikes++;
+		if (g_sbu_strikes >= SBU_STRIKE_LIMIT) {
+			g_sbu_state = 2;
+		}
+		return;
+	}
+
+	g_sbu[SBU_TX_FIFO / 4] = c;
+	g_sbu[SBU_M_IRQ_CLEAR / 4] = SBU_M_TX_WM_EV;
+
+	if (!sbu_poll(SBU_M_IRQ_STATUS, SBU_M_DONE, SBU_DONE_TIMEOUT_US)) {
+		sbu_abort_m();
+		g_sbu_strikes++;
+		if (g_sbu_strikes >= SBU_STRIKE_LIMIT) {
+			g_sbu_state = 2;
+		}
+		return;
+	}
+	g_sbu[SBU_M_IRQ_CLEAR / 4] = SBU_M_DONE;
+	g_sbu_strikes = 0;
+}
+
+void
+fuxi_sbu_log(const char *line)
+{
+	if (g_sbu_state == 0) {
+		unsigned en = 0;
+
+		if (!(PE_parse_boot_argn("fuxi-sbu", &en, sizeof(en)) && en == 1)) {
+			g_sbu_state = 2;
+			return;
+		}
+		vm_offset_t va = ml_io_map((vm_offset_t)SBU_SE_BASE, SBU_MAP_SIZE);
+
+		if (va == 0) {
+			g_sbu_state = 2;
+			return;
+		}
+		g_sbu = (volatile uint32_t *)(uintptr_t)va;
+		sbu_init();
+		g_sbu_state = 1;
+	}
+	if (g_sbu_state != 1) {
+		return;
+	}
+	for (; *line != '\0'; line++) {
+		sbu_putc((uint8_t)*line);
+	}
 }
