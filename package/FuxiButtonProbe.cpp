@@ -265,8 +265,8 @@ void buttonsThread(void *, wait_result_t) {
             if (!qudLinked) IOSleep(1000);
         }
         if (qudLinked) {
-            printf("[fuxi-buttons] QUD cold boot linked, ladder=0x%x gdscr-phy=0x%x gdscr-usb=0x%x\n",
-                   fuxi_qud_verdict[6], fuxi_qud_verdict[3], fuxi_qud_verdict[4]);
+            printf("[fuxi-buttons] QUD cold boot linked, ladder=0x%x gdscr-phy=0x%x gdscr-usb=0x%x verdict1=0x%x\n",
+                   fuxi_qud_verdict[6], fuxi_qud_verdict[3], fuxi_qud_verdict[4], fuxi_qud_verdict[1]);
         } else {
             printf("[fuxi-buttons] QUD cold boot silent, ladder=0x%x err=%u: to fastboot\n",
                    fuxi_qud_verdict[6], fuxi_qud_verdict[1]);
@@ -295,9 +295,12 @@ void buttonsThread(void *, wait_result_t) {
             /* fuxi(73r): dense first-death code in bits 0..2
              * (raw 5->4, 6->5), mapok in bit 3 (mark 0x8000000).
              * The fail bit retires: constant 1 on every pull-back. */
-            const unsigned rcv = (fuxi_qud_verdict[2] >> 8) & 7u;
-            code |= (rcv <= 3u) ? rcv : (rcv == 5u ? 4u : (rcv == 6u ? 5u : 6u));
-            if ((ladder & 0x8000000u) != 0) code |= 8u;
+            /* fuxi(73u): digit = power-path booleans in the CLEAN word
+             * verdict[1] (zero other writers): b0 power_on called, b1 tcsr
+             * alive, b2 retry-block call, b3 vote reached. The verdict[6]
+             * marks retire: the retry block ORs (result<<24) over them -
+             * t52..t61 cold mark reads were refusal-code ghosts. */
+            code |= fuxi_qud_verdict[1] & 0xFu;
             /* fuxi(73k): rung term retired - t44's 263 s admitted no
              * (rung, code) solution, so the code digit alone modulates
              * the landing time now: base + 10 s x code. */
@@ -308,8 +311,7 @@ void buttonsThread(void *, wait_result_t) {
              * executed and killed; receipts=0 = maps/lookup/TCS
              * death upstream of a completed send. */
             (void)rung;
-            (void)code; /* fuxi(73t): sleep zeroed, keep the digit computed */
-            IOSleep(0); /* fuxi(73t): BASE RE-ANCHOR - digit sleep zeroed, landing = pure boot+poll budget */
+            IOSleep(10000u * code); /* fuxi(73u): landing = 142 + 10 s x (b0+2b1+4b2+8b3) */
             requestBootloader("fuxi-qud-cold-fail");
         }
     }

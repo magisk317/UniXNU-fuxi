@@ -580,6 +580,7 @@ static int fuxi_rails_vote(void) {
     /* fuxi(73o): entry + window-health marks (spare verdict[6] bits
      * 24..26; the cold landing digit reads them). */
     FUXI_STEP(0x1000000u);
+    __atomic_fetch_or(&fuxi_qud_verdict[1], 8u, __ATOMIC_RELEASE); /* fuxi(73u): b3 vote reached */
     if (ok) FUXI_STEP(0x8000000u); /* fuxi(73r): mapok - both window maps non-null at entry */
     if (ok && *(const volatile uint32_t *)((uintptr_t)fuxi_cmdb_va + 4u) == QCOM_CMD_DB_MAGIC) FUXI_STEP(0x2000000u); /* fuxi(73p): library parity - magic is at db+4 */
     { const uint32_t fuxi_drv = fuxi_rsc_va ? *(const volatile uint32_t *)(uintptr_t)fuxi_rsc_va : 0u;
@@ -616,7 +617,9 @@ static int fuxi_rails_vote(void) {
 
 static int fuxi_usb_power_on(void)
 {
+    __atomic_fetch_or(&fuxi_qud_verdict[1], 1u, __ATOMIC_RELEASE); /* fuxi(73u): b0 power_on called */
     if (!fuxi_tcsr_va) return 0;
+    __atomic_fetch_or(&fuxi_qud_verdict[1], 2u, __ATOMIC_RELEASE); /* fuxi(73u): b1 tcsr alive */
     FUXI_STEP(0x10u);
     /* fuxi(73i): vote the rails before touching a power domain; a
      * refusal raises spare bit 21 (outside the rung decode) but the
@@ -753,6 +756,7 @@ static int fuxi_usb_power_on(void)
                 /* fuxi(73j): trust the GDSC word - a GDSC-up refusal runs
                  * only the unconfigured tail, never BCR reset pulses. */
                 fuxi_cold_collapse = ((*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u) ? 0 : 1;
+                __atomic_fetch_or(&fuxi_qud_verdict[1], 4u, __ATOMIC_RELEASE); /* fuxi(73u): b2 retry-block call */
                 fuxi_usb_power_on();
             }
             QUSB_RESULT fuxi_retry = QcomUsbInspectInherited(physical_read, 0, &inherited);
