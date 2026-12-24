@@ -13,6 +13,7 @@
 #include <vm/vm_map_xnu.h>
 #endif
 #include <ipc/ipc_space.h>
+#include <ipc/ipc_entry.h>
 #include <ipc/ipc_port.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
@@ -46,9 +47,17 @@ void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 
 #define FUXI_TOP_CPU 5
 #define FUXI_TOP_MEM 5
-#define FUXI_WATCHED 9
+#define FUXI_WATCHED 10
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
+
+// fuxi(62): emit one witness line to BOTH the console (QUD face) and the rack SBU mirror.
+static void
+fuxi_emit(const char *line)
+{
+	printf("%s", line);
+	fuxi_sbu_log(line);
+}
 
 static unsigned g_stuck_snaps;  // stall-exit=1: consecutive snapshots that saw a stalled boot
 static unsigned g_plateau_snaps;  // stall-exit leg 2: consecutive snapshots where SpringBoard was not on post
@@ -63,6 +72,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"audiomxd",
 	"iconservicesagent",
 	"lsd",
+	"launchd",  /* fuxi(63): t24 named the black hole = launchd's RPC inbox (114 deep, head kid 0x400000CF frozen). It was the only watched-able prime suspect missing from the table. */
 };
 
 struct fuxi_prev_thr {
@@ -117,6 +127,7 @@ struct fuxi_watch_row {
 	unsigned msg_src;        // header msgh_local_port
 	int msg_peer_pid;        // header-dest receiver (-1 unresolved, 0 kernel)
 	int main_xr;             // KERN_* of the register-x3 dest translate (0=ok)
+	unsigned xr_streak;        // fuxi(66): consecutive scans failing dest translate (rdesc gate)
 	int msg_rc;              // KERN_* of the header read (-2 = not attempted)
 	unsigned prt_otype;      // io_type (IKOT_*) of the register-dp port
 	uint64_t prt_ko;         // PAC-stripped ip_kobject of that port
@@ -271,34 +282,13 @@ extern kern_return_t vm_map_read_user(vm_map_t map, vm_map_address_t src_addr, v
 static void
 fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 {
-	proc_t p = proc_find(pid);
-	if (!p) {
-		return;
-	}
-	task_t task = proc_task(p);
-	vm_map_t map = task ? get_task_map_reference(task) : NULL;
-	if (map) {
-		char line[400];
-		int at = snprintf(line, sizeof(line), "[fuxi-ui]   %s[%d] stack:", name, pid);
-		for (int depth = 0; depth < 14 && fp && !(fp & 0xf) && at < (int)sizeof(line) - 20; ++depth) {
-			uint64_t frame[2] = {0, 0};
-			if (vm_map_read_user(map, (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS) {
-				break;
-			}
-			const uint64_t ret = FUXI_STRIP_PC(frame[1]);
-			if (!ret) {
-				break;
-			}
-			at += snprintf(line + at, sizeof(line) - (size_t)at, " %llx", (unsigned long long)ret);
-			if (frame[0] <= fp) {
-				break;
-			}
-			fp = frame[0];
-		}
-		printf("%s\n", line);
-		vm_map_deallocate(map);
-	}
-	proc_rele(p);
+	/* fuxi(71): per-frame vm_map_read_user walk REMOVED. t31 scan died
+	 * right after the "stk p=1 walk" pulse - frame reads into launchd's
+	 * frozen vm_map (map lock held by the parked owner). Rows keep every
+	 * kernel-side field; only the user stack line goes away. */
+	(void)name;
+	(void)pid;
+	(void)fp;
 }
 
 static int
@@ -312,7 +302,11 @@ scan_proc(proc_t p, void *arg)
 		return PROC_RETURNED;
 	}
 	++ctx->procs_seen;
-	printf("[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
+	{
+		char nb[48];
+		snprintf(nb, sizeof(nb), "[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
+		fuxi_emit(nb);
+	}
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
 	const int widx = watched_index(name);
@@ -472,7 +466,9 @@ scan_proc(proc_t p, void *arg)
 
 	task_unlock(task);
 	if (wr) {
-		printf("[fsc] p=%d collected\n", wr->pid);
+		char cb[48];
+		snprintf(cb, sizeof(cb), "[fsc] p=%d collected\n", wr->pid);
+		fuxi_emit(cb);
 	}
 
 	if (wr) {
@@ -489,42 +485,12 @@ scan_proc(proc_t p, void *arg)
 		wr->prt_kbits = 0;
 		wr->prt_ksz = 0;
 	}
-	if (wr && wr->has_main && wr->main_trap == -47 && wr->main_dest_port && space) {
-		printf("[fsc] p=%d xlate 0x%x\n", wr->pid, wr->main_dest_port);
-		ipc_port_t port = IP_NULL;
-		kern_return_t xr = ipc_port_translate_send(space, wr->main_dest_port, &port);
-		wr->main_xr = (xr == KERN_SUCCESS) ? 0 : (int)xr;  /* 4=INVALID_NAME 11=DEADNAME */
-		if (xr == KERN_SUCCESS) {
-			if (ip_in_space(port, ipc_space_kernel)) {
-				wr->main_peer_pid = 0;
-			} else {
-				wr->main_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
-			}
-			wr->prt_otype = (unsigned)port->ip_object.io_type;
-			wr->prt_ko = FUXI_STRIP_DATA(port->ip_kobject);
-			wr->prt_recv = FUXI_STRIP_DATA(port->ip_receiver);
-			wr->prt_srights = (unsigned)port->ip_srights;
-			wr->prt_sorights = (unsigned)port->ip_sorights;
-			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
-			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
-			wr->prt_kid = -1;
-			if (wr->prt_msgcnt > 0) {
-				ipc_kmsg_t kmsg = ipc_kmsg_queue_first(&port->ip_messages.imq_messages);
-				if (kmsg != NULL) {
-					mach_msg_header_t *kh = ikm_header(kmsg);
-					wr->prt_kid = (int64_t)kh->msgh_id;
-					wr->prt_kbits = kh->msgh_bits;
-					wr->prt_ksz = (uint32_t)kh->msgh_size;
-				}
-			}
-#if MACH_ASSERT
-			wr->prt_made = (int)port->ip_made_pid;
-#endif
-			wr->prt_tried = 1;
-			ip_mq_unlock(port);
-			ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
-		}
-	}
+	/* fuxi(71): dest-port witness REMOVED. t32 scan died inside
+	 * ipc_port_translate_send() on lsd's parked name 0x2b0b - the ip_lock
+	 * of the very port its owner parked on, taken while proc_iterate held
+	 * the proc list lock. rdesc never fired once in 7 rounds; the prt
+	 * field set rode on this translate's success path and goes with it.
+	 * 55e discipline: never lock-deref a port a frozen task owns. */
 	if (wr) {
 		wr->msg_rc = -2;   /* header read not attempted this scan */
 		wr->msg_bits = 0;
@@ -542,7 +508,9 @@ scan_proc(proc_t p, void *arg)
 	 */
 	if (wr && wr->has_main && wr->main_trap == -47 && space &&
 	    wr->main_msg && wr->main_msg < 0x8000000000ull) {
-		printf("[fsc] p=%d usrd\n", wr->pid);
+		char ub[48];
+		snprintf(ub, sizeof(ub), "[fsc] p=%d usrd\n", wr->pid);
+		fuxi_emit(ub);
 		struct {
 			uint32_t bits;
 			uint32_t size;
@@ -562,24 +530,15 @@ scan_proc(proc_t p, void *arg)
 				wr->msg_id = h.id;
 				wr->msg_dest = h.dest;
 				wr->msg_src = h.local;
-				if (h.dest != 0) {
-					ipc_port_t port = IP_NULL;
-
-					if (ipc_port_translate_send(space, (unsigned)h.dest, &port) == KERN_SUCCESS) {
-						if (ip_in_space(port, ipc_space_kernel)) {
-							wr->msg_peer_pid = 0;
-						} else {
-							wr->msg_peer_pid = ipc_port_get_receiver_task_locked(port, NULL);
-						}
-						ip_mq_unlock(port);
-						ipc_port_release_send(port);  /* translate_send handed +1 ref: drop it */
-					}
-				}
+				/* fuxi(71): msg-dest translate_send REMOVED (same
+				 * lock-deref disease; t31 survived it only by lottery).
+				 * msg_peer_pid stays -1; the rpc line itself survives. */
 			}
 			else {
 				wr->msg_size = 0;
 			}
 			vm_map_deallocate(wmap);
+			fuxi_sbu_log("[fsc] usrd-ok\n");
 		}
 	}
 	if (space) {
@@ -606,7 +565,11 @@ fuxi_stall_diag_tick(unsigned sec)
 	}
 	memset(&gSnap, 0, sizeof(gSnap));
 	gSnap.gen = ++gSnapGen;
-	printf("[fsc] gen=%u iterate\n", gSnap.gen);
+	{
+		char ib[48];
+		snprintf(ib, sizeof(ib), "[fsc] gen=%u iterate\n", gSnap.gen);
+		fuxi_emit(ib);
+	}
 	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, scan_proc, &gSnap, NULL, NULL);
 
 	{
@@ -674,23 +637,30 @@ fuxi_stall_diag_tick(unsigned sec)
 			if (ms < 50) {
 				break;
 			}
-			printf("[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx\n",
+			char tb[128];
+			snprintf(tb, sizeof(tb), "[fuxi-top] #%u %s[%d] tid=%llu cpu=%llums st=0x%x pri=%d trap=%lld pc=0x%llx\n",
 			    i + 1, r->name, r->pid, (unsigned long long)r->tid, (unsigned long long)ms,
 			    r->state, r->pri, (long long)r->trap, (unsigned long long)r->pc);
+			fuxi_emit(tb);
 		}
 	}
 
 	/* Top 5 memory processes */
-	printf("[fuxi-mem]");
-	for (unsigned i = 0; i < FUXI_TOP_MEM; ++i) {
-		const struct fuxi_mem_row *m = &gSnap.top_mem[i];
-		if (!m->fp_bytes) {
-			break;
+	{
+		char mb[256];
+		int mat = snprintf(mb, sizeof(mb), "[fuxi-mem]");
+		for (unsigned i = 0; i < FUXI_TOP_MEM; ++i) {
+			const struct fuxi_mem_row *m = &gSnap.top_mem[i];
+			if (!m->fp_bytes) {
+				break;
+			}
+			mat += snprintf(mb + mat, sizeof(mb) - (size_t)mat, " %s[%d]=%lluMB(%ut)",
+			    m->name, m->pid, (unsigned long long)(m->fp_bytes >> 20), m->threads);
 		}
-		printf(" %s[%d]=%lluMB(%ut)",
-		    m->name, m->pid, (unsigned long long)(m->fp_bytes >> 20), m->threads);
+		mat += snprintf(mb + mat, sizeof(mb) - (size_t)mat, "\n");
+		(void)mat;
+		fuxi_emit(mb);
 	}
-	printf("\n");
 
 	/* Watched UI processes: main thread + peer resolution + user stack + hot helper thread */
 	for (unsigned i = 0; i < FUXI_WATCHED; ++i) {
@@ -709,7 +679,8 @@ fuxi_stall_diag_tick(unsigned sec)
 		}
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
-		printf("[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx\n",
+		char ul[400];
+		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx t=%us\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
@@ -718,7 +689,8 @@ fuxi_stall_diag_tick(unsigned sec)
 		    w->main_dest_port, w->main_rcv_port,
 		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
-		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr);
+		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr, sec);
+		fuxi_emit(ul);
 		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
 			char ln[80];
 
@@ -729,7 +701,9 @@ fuxi_stall_diag_tick(unsigned sec)
 		// Probe: the main thread's user call chain (frame records x29 -> {fp, lr}), read here without any lock held, to name what a
 		// blocked main thread (Preferences waiting in mach_msg) waits for. Addresses are slid; subtract slide= to symbolize.
 		if (w->fx[0]) {
-			printf("[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
+			char fb[96];
+			snprintf(fb, sizeof(fb), "[fuxi-ui]   %s[%d] %s\n", kWatchedProcs[i], w->pid, w->fx);
+			fuxi_emit(fb);
 		}
 		if (w->main_fp && w->main_trap == -47) {
 			fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->main_fp);
@@ -744,30 +718,36 @@ fuxi_stall_diag_tick(unsigned sec)
 						strlcpy(mpeer, "?", sizeof(mpeer));
 					}
 				}
-				printf("[fuxi-ui]   %s[%d] rpc rc=%d bits=0x%x size=%u id=0x%x "
+				char rb[160];
+				snprintf(rb, sizeof(rb), "[fuxi-ui]   %s[%d] rpc rc=%d bits=0x%x size=%u id=0x%x "
 				    "dest=0x%x peer=%s[%d] src=0x%x\n",
 				    kWatchedProcs[i], w->pid, w->msg_rc, w->msg_bits,
 				    w->msg_size, w->msg_id, w->msg_dest, mpeer,
 				    w->msg_peer_pid, w->msg_src);
+				fuxi_emit(rb);
 				if (w->prt_tried) {
-					printf("[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d kid=%lld kbits=0x%x ksz=%u\n",
+					char pb[256];
+					snprintf(pb, sizeof(pb), "[fuxi-ui]   %s[%d] prt dp=0x%x otype=%u ko=0x%llx recv=0x%llx sr=%u sor=%u mc=%u km=0x%llx made=%d xr=%d kid=%lld kbits=0x%x ksz=%u\n",
 					    kWatchedProcs[i], w->pid, w->main_dest_port, w->prt_otype,
 					    w->prt_ko, w->prt_recv, w->prt_srights, w->prt_sorights,
 
 					                        w->prt_msgcnt, w->prt_kmsg,
 					                        w->prt_made, w->main_xr,
 					                        w->prt_kid, (unsigned)w->prt_kbits, w->prt_ksz);
+					fuxi_emit(pb);
 				}
 			}
 		}
 		if (gSnap.gen > 1 && w->has_hot) {
 			const uint64_t hot_ms = mach_to_ms(w->hot_delta_mach);
 			if (hot_ms >= 200) {
-				printf("[fuxi-ui]   %s[%d] hot tid=%llu st=0x%x pri=%d cpu=%llums trap=%lld pc=0x%llx lr=0x%llx\n",
+				char hb[160];
+				snprintf(hb, sizeof(hb), "[fuxi-ui]   %s[%d] hot tid=%llu st=0x%x pri=%d cpu=%llums trap=%lld pc=0x%llx lr=0x%llx\n",
 				    kWatchedProcs[i], w->pid, (unsigned long long)w->hot_tid,
 				    w->hot_state, w->hot_pri, (unsigned long long)hot_ms,
 				    (long long)w->hot_trap, (unsigned long long)w->hot_pc,
 				    (unsigned long long)w->hot_lr);
+				fuxi_emit(hb);
 				if (w->hot_fp && (i == 1 || w->hot_trap == 301)) {
 					fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->hot_fp);
 				}
@@ -776,10 +756,12 @@ fuxi_stall_diag_tick(unsigned sec)
 		if (i == 1 && w->blk_count && gSnap.watched[0].present &&
 		    gSnap.watched[0].main_trap == -47 && gSnap.watched[0].main_peer_pid == w->pid) {
 			for (unsigned bi = 0; bi < w->blk_count; ++bi) {
-				printf("[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
+				char bb[160];
+				snprintf(bb, sizeof(bb), "[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
 				    w->pid, bi, (unsigned long long)w->blk_tid[bi],
 				    w->blk_state[bi], w->blk_pri[bi], (long long)w->blk_trap[bi],
 				    (unsigned long long)w->blk_pc[bi], (unsigned long long)w->blk_lr[bi]);
+				fuxi_emit(bb);
 				if (w->blk_fp[bi]) {
 					fuxi_print_user_stack("backboardd-blk", w->pid, w->blk_fp[bi]);
 				}
@@ -854,6 +836,32 @@ fuxi_stall_diag_tick(unsigned sec)
 #define SBU_DONE_TIMEOUT_US    20000u
 #define SBU_ABORT_TIMEOUT_US   2000u
 #define SBU_STRIKE_LIMIT       16u
+
+/*
+ * fuxi(64): RX on the S sequencer of the same SE, ported verbatim from the
+ * receive_ready/receive_data pair of fuxi-geni-serial-console.patch (the 58-era
+ * console driver whose RX wire t15 proved live: PL2303 TX -> SBU -> GENI RX).
+ * TX rides M, RX rides S: the two sequencers never contend.
+ */
+#define SBU_S_CMD0             0x630u
+#define SBU_S_IRQ_STATUS       0x640u
+#define SBU_RX_FIFO            0x780u
+#define SBU_RX_FIFO_STATUS     0x804u
+#define SBU_RX_WATERMARK       0x810u
+#define SBU_RX_RFR_WMARK       0x814u
+#define SBU_RX_PACK_CFG0       0x284u
+#define SBU_RX_PACK_CFG1       0x288u
+#define SBU_UART_RX_WORD_LEN   0x28cu
+#define SBU_UART_RX_STALE_CNT  0x294u
+#define SBU_START_READ         (0x1u << 27)
+#define SBU_RX_WC_MASK         0x01ffffffu
+#define SBU_RX_LAST            (1u << 31)
+#define SBU_RX_LAST_VALID_SHFT 28u
+#define SBU_BYTES_PER_WORD     4u
+#define SBU_RX_WM_LEVEL        8u
+#define SBU_RX_RFR_LEVEL       14u
+#define SBU_RX_STALE_TICKS     160u
+#define SBU_RX_BITS_PER_CHAR   8u
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -931,6 +939,73 @@ sbu_abort_s(void)
 	g_sbu[SBU_FORCE_DEFAULT / 4] = SBU_FORCE_DEF_BIT;
 }
 
+static uint32_t g_rx_cached_bytes;
+static unsigned g_rx_cached_cnt;
+
+/* geni_se_setup_s_cmd(UART_START_READ, 0). Polled RX has no IRQ to re-arm it. */
+static void
+sbu_rx_arm(void)
+{
+	g_sbu[SBU_S_IRQ_CLEAR / 4] = g_sbu[SBU_S_IRQ_STATUS / 4];
+	g_sbu[SBU_S_CMD0 / 4] = SBU_START_READ;
+}
+
+static unsigned
+sbu_receive_ready(void)
+{
+	if (g_sbu_state != 1) {
+		return 0;
+	}
+	if (g_rx_cached_cnt > 0) {
+		return 1;
+	}
+	if ((g_sbu[SBU_RX_FIFO_STATUS / 4] & SBU_RX_WC_MASK) != 0) {
+		return 1;
+	}
+	if ((g_sbu[SBU_STATUS / 4] & SBU_S_ACTIVE) == 0) {
+		sbu_rx_arm();
+	}
+	return 0;
+}
+
+/*
+ * qcom_geni_serial_get_char(). Unlike the 58 patch version this does NOT clear
+ * the M sequencer's IRQ status: TX putc runs on another thread and its
+ * watermark/DONE events must not be swept between register reads. Only S-side
+ * events belong to RX.
+ */
+static uint8_t
+sbu_receive_data(void)
+{
+	if (g_rx_cached_cnt == 0) {
+		uint32_t status;
+		uint32_t word_cnt;
+
+		g_sbu[SBU_S_IRQ_CLEAR / 4] = g_sbu[SBU_S_IRQ_STATUS / 4];
+		status = g_sbu[SBU_RX_FIFO_STATUS / 4];
+		word_cnt = status & SBU_RX_WC_MASK;
+		if (word_cnt == 0) {
+			return 0xff;
+		}
+		g_rx_cached_bytes = g_sbu[SBU_RX_FIFO / 4];
+		g_rx_cached_cnt = SBU_BYTES_PER_WORD;
+		if ((word_cnt == 1) && (status & SBU_RX_LAST)) {
+			uint32_t valid = (status >> SBU_RX_LAST_VALID_SHFT) & 0x7u;
+			/* A zero byte count means a full FIFO word, as in Linux. */
+			if ((valid > 0) && (valid <= SBU_BYTES_PER_WORD)) {
+				g_rx_cached_cnt = valid;
+			}
+		}
+	}
+	if (g_rx_cached_cnt == 0) {
+		return 0xff;
+	}
+	g_rx_cached_cnt--;
+	uint8_t c = (uint8_t)(g_rx_cached_bytes & 0xffu);
+	g_rx_cached_bytes >>= 8;
+	return c;
+}
+
 static void
 sbu_init(void)
 {
@@ -969,6 +1044,18 @@ sbu_init(void)
 	g_sbu[SBU_TX_PACK_CFG1 / 4] = SBU_PACK_CFG1_VAL;
 	g_sbu[SBU_BYTE_GRAN / 4] = 0;
 	g_sbu[SBU_TX_WATERMARK / 4] = SBU_WM_LEVEL;
+
+	/* fuxi(64): RX packing, watermarks and the stale timeout that closes a
+	 * partial FIFO word (RX_LAST), then arm the S-sequencer streaming read. */
+	g_sbu[SBU_RX_PACK_CFG0 / 4] = SBU_PACK_CFG0_VAL;
+	g_sbu[SBU_RX_PACK_CFG1 / 4] = SBU_PACK_CFG0_VAL;
+	g_sbu[SBU_UART_RX_WORD_LEN / 4] = SBU_RX_BITS_PER_CHAR;
+	g_sbu[SBU_RX_WATERMARK / 4] = SBU_RX_WM_LEVEL;
+	g_sbu[SBU_RX_RFR_WMARK / 4] = SBU_RX_RFR_LEVEL;
+	g_sbu[SBU_UART_RX_STALE_CNT / 4] = SBU_RX_STALE_TICKS;
+	g_rx_cached_bytes = 0;
+	g_rx_cached_cnt = 0;
+	/* fuxi(68) A: S engine stays unarmed (RX register surface zero). */
 }
 
 /* qcom_geni_serial_setup_tx() + qcom_geni_serial_poll_put_char(), TX subset. */
@@ -1003,30 +1090,165 @@ sbu_putc(uint8_t c)
 	g_sbu_strikes = 0;
 }
 
+/* fuxi(64): TX serialization between the scan witness and the uart-cmd echo/
+ * heartbeat (the repo-proven touch-probe pattern: __atomic_exchange_n + yield).
+ * Holds are one line of TX (~1.5 ms at 115200 worst case); diagnostic engine. */
+static volatile uint32_t g_sbu_tx_lock;
+
+static void
+sbu_tx_lock(void)
+{
+	while (__atomic_exchange_n(&g_sbu_tx_lock, 1u, __ATOMIC_ACQUIRE)) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+}
+
+static void
+sbu_tx_unlock(void)
+{
+	__atomic_store_n(&g_sbu_tx_lock, 0u, __ATOMIC_RELEASE);
+}
+
 void
 fuxi_sbu_log(const char *line)
 {
+	/* fuxi(64): two threads now TX (scan witness + uart-cmd echo/heartbeat);
+	 * the M-sequencer transaction sequence must not interleave. An interrupt
+	 * lock is acceptable here: worst-case hold is one line (~1.5 ms at
+	 * 115200) and this is a diagnostic engine. */
+	sbu_tx_lock();
 	if (g_sbu_state == 0) {
 		unsigned en = 0;
 
 		if (!(PE_parse_boot_argn("fuxi-sbu", &en, sizeof(en)) && en == 1)) {
 			g_sbu_state = 2;
+			sbu_tx_unlock();
 			return;
 		}
 		vm_offset_t va = ml_io_map((vm_offset_t)SBU_SE_BASE, SBU_MAP_SIZE);
 
 		if (va == 0) {
 			g_sbu_state = 2;
+			sbu_tx_unlock();
 			return;
 		}
 		g_sbu = (volatile uint32_t *)(uintptr_t)va;
 		sbu_init();
 		g_sbu_state = 1;
 	}
+	if (g_sbu_state == 1) {
+		for (; *line != '\0'; line++) {
+			sbu_putc((uint8_t)*line);
+		}
+	}
+	sbu_tx_unlock();
+}
+
+/*
+ * fuxi(64) uart command channel, port of 58/58b onto the native RX above:
+ * host 'printf FXRB > /dev/ttyUSB0' rides PL2303 TX -> SBU -> this SE's RX
+ * FIFO; the magic fires on append (58b lesson: newline-independent,
+ * chunk-split tolerant) and hands the device back through the stall-exit leg
+ * (PMIC SDAM cell + PSCI reset, 55f real fastboot leg). Echoes lifetime-capped.
+ * Called ONLY from the dedicated fuxi-uart-cmd glue thread: single consumer,
+ * so the RX word cache and line buffer need no lock.
+ */
+static char g_uart_rx_line[64];
+static unsigned g_uart_rx_len;
+static unsigned g_uart_rx_echoes;
+
+void
+fuxi_uart_cmd_poll(void)
+{
+	char chunk[24];
+	int n = 0;
+	/* fuxi(68) A: RX OFF this round. No S-sequencer register is
+	 * touched here: the poller itself is the last standing suspect
+	 * for the t26/t28/t29 kernel-side global freezes (its unarmed
+	 * S-side pokes race the TX lock holder's M-sequencer). */
+	if (1) {
+		return;
+	}
+
+
+	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
+		chunk[n++] = (char)sbu_receive_data();
+	}
+
+	for (int i = 0; i < n; i++) {
+		char c = chunk[i];
+		if (c == '\r' || c == '\n') {
+			if (g_uart_rx_len && g_uart_rx_echoes < 16) {
+				char eb[96];
+
+				g_uart_rx_echoes++;
+				snprintf(eb, sizeof eb, "[uart-rx] %.*s\n", (int)g_uart_rx_len, g_uart_rx_line);
+				fuxi_emit(eb);
+			}
+			g_uart_rx_len = 0;
+			continue;
+		}
+		if (c >= 0x20 && c < 0x7f && g_uart_rx_len < sizeof(g_uart_rx_line)) {
+			g_uart_rx_line[g_uart_rx_len++] = c;
+			if (g_uart_rx_len >= 4 &&
+			    memcmp(g_uart_rx_line + g_uart_rx_len - 4, "FXRB", 4) == 0) {
+				fuxi_emit("[uart-rx] FXRB: handing device back to fastboot\n");
+				fuxi_stall_exit_request("uart-fxrb");
+				g_uart_rx_len = 0;
+			}
+		}
+	}
+}
+
+/*
+ * fuxi(67) panic capture. t26/t28 proved the recurring t~55-65s deaths are
+ * kernel-wide panics whose text has no output face on this board (no ADT
+ * serial node => no console sink). pexpert forwards every panic's formatted
+ * message through PE_arm_debug_panic_hook (writable in DEVELOPMENT kernels).
+ * Chain ours in front of it and TX the string over the SBU mirror: raw and
+ * LOCK-FREE on purpose - the panicking context may already hold the tx
+ * spinlock on another CPU; an interleaved line merely costs readability, a
+ * spin there would cost the message. Recursion is flagged off.
+ */
+static void (*g_prev_panic_hook)(const char *);
+static volatile int g_panic_tx_busy;
+
+static void
+sbu_tx_nolock(const char *s)
+{
 	if (g_sbu_state != 1) {
 		return;
 	}
-	for (; *line != '\0'; line++) {
-		sbu_putc((uint8_t)*line);
+	for (; *s != '\0'; s++) {
+		sbu_putc((uint8_t)*s);
 	}
+}
+
+static void
+fuxi_panic_tx(const char *str)
+{
+	if (g_panic_tx_busy == 0) {
+		g_panic_tx_busy = 1;
+		sbu_tx_nolock("\n[fuxi-panic] ");
+		sbu_tx_nolock(str);
+		sbu_tx_nolock("\n");
+		g_panic_tx_busy = 0;
+	}
+	if (g_prev_panic_hook != NULL) {
+		g_prev_panic_hook(str);
+	}
+}
+
+void
+fuxi_panic_hook_install(void)
+{
+	static int done;
+
+	if (done) {
+		return;
+	}
+	done = 1;
+	g_prev_panic_hook = PE_arm_debug_panic_hook;
+	PE_arm_debug_panic_hook = fuxi_panic_tx;
+	fuxi_emit("[fsc] panic-hook installed\n");
 }
