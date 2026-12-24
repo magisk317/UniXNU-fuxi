@@ -531,15 +531,12 @@ scan_proc(proc_t p, void *arg)
 			wr->prt_msgcnt = (unsigned)port->ip_messages.imq_msgcount;
 			wr->prt_kmsg = (uint64_t)(uintptr_t)port->ip_messages.imq_messages.head;
 			wr->prt_kid = -1;
-			if (wr->prt_msgcnt > 0) {
-				ipc_kmsg_t kmsg = ipc_kmsg_queue_first(&port->ip_messages.imq_messages);
-				if (kmsg != NULL) {
-					mach_msg_header_t *kh = ikm_header(kmsg);
-					wr->prt_kid = (int64_t)kh->msgh_id;
-					wr->prt_kbits = kh->msgh_bits;
-					wr->prt_ksz = (uint32_t)kh->msgh_size;
-				}
-			}
+			/* fuxi(65): the kmsg header peek is REMOVED. Knife-64 stage pulses
+			 * pinned the t26 kernel-wide death between peer-ok and ports-ok,
+			 * and this is the only statement in that window dereferencing a
+			 * pointer that the port object itself does not own (the queue head
+			 * of iconservicesagent's dead receiver queue). Single-variable
+			 * acquittal trial: witness lines keep their shape, kid stays -1. */
 #if MACH_ASSERT
 			wr->prt_made = (int)port->ip_made_pid;
 #endif
