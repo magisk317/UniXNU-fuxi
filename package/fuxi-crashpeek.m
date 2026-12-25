@@ -101,10 +101,36 @@ static void markUsed(NSArray *frames, NSMutableArray *idx)
     }
 }
 
+// fuxi(114): the compact digest is not enough - locationd and the split iOS 27
+// shared cache are both stripped, so no local symbol source exists. But the raw
+// .ips payload (pretty-printed JSON) carries ReportCrash's FULL parse, including
+// per-thread threadState (pc/lr/sp/far/esr) that my digest dropped. Ship the
+// first RAW_CAP bytes of RAW_FILES reports; the host re-joins the FXLOG-prefixed
+// lines offline.
+#define RAW_CAP (16u * 1024u)
+#define RAW_FILES 6
+static unsigned gRawDumps;
+
+static void dumpRaw(NSString *path, NSString *name)
+{
+    if (gRawDumps >= RAW_FILES) return;
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d || d.length == 0 || d.length > 2u * 1024u * 1024u) return;
+    unsigned n = (unsigned)d.length < RAW_CAP ? (unsigned)d.length : RAW_CAP;
+    printf("[cp RAW-BEGIN %.100s size=%u shipped=%u]\n", name.UTF8String,
+           (unsigned)d.length, n);
+    fwrite(d.bytes, 1, n, stdout);
+    if (n < (unsigned)d.length) printf("[cp RAW-TRUNCATED]\n");
+    printf("\n[cp RAW-END]\n");
+    fflush(stdout);
+    gRawDumps++;
+}
+
 static void dumpReport(NSString *path, NSString *name)
 {
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!text) { printf("[cp] %s: read failed\n", name.UTF8String); return; }
+    dumpRaw(path, name);
     NSRange nl = [text rangeOfString:@"\n"];
     NSString *head = nl.location == NSNotFound ? text : [text substringToIndex:nl.location];
     NSString *body = nl.location == NSNotFound ? @"" : [text substringFromIndex:nl.location + 1];
