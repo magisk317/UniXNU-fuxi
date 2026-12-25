@@ -822,13 +822,13 @@ static int fuxi_gnss_send_master_client(fuxi_modem_link *link)
        mpss-loc_client.c:92) answered IND status=1 INVALID-KEY = ZERO
        information (key check precedes the holder check, :3149 vs
        :3176). This dose carries the second constant in the same table,
-       the TEST key 0xF88FABCD (loc_client.c:93), LE bytes CD FA 88 0F:
+       the TEST key 0xF88FABCD (loc_client.c:93), LE bytes CD AB 8F F8:
        status=0 then means WE hold the seat, status=2 names it taken.
        FIRST LOC message per mb003 chain (before INFORM/REG). Observation
        only - the chain proceeds whatever the answer is. */
     uint8_t tlvs[7];
     tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
-    tlvs[3] = 0xCD; tlvs[4] = 0xFA; tlvs[5] = 0x88; tlvs[6] = 0x0F;
+    tlvs[3] = 0xCD; tlvs[4] = 0xAB; tlvs[5] = 0x8F; tlvs[6] = 0xF8;
     int rc = fuxi_gnss_send_qmi(link, 0x00BAu, tlvs, sizeof tlvs);
     if (rc == 0) printf("[gnss] MASTER-CLIENT-REQ txn=%u\n", (unsigned)link->loc_txn);
     return rc;
