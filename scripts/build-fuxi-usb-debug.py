@@ -758,7 +758,18 @@ static int fuxi_qmp_bringup(void)
           if (up84) fuxi_sbu_log("Q85DANCE ");
       }
       fuxi_sbu_hex("Q85S1 ", *g84); fuxi_sbu_hex("Q85T1 ", *c84);
-      if (!up84) { fuxi_sbu_log("Q82PF "); return 0; } }
+      { volatile uint32_t *x86 = fuxi_gcc(FUXI_GDSCR_PHY);
+        barrier(0); *x86 = *x86 & ~0x1000u; barrier(0);
+        fuxi_sbu_hex("Q86F0 ", *x86);
+        barrier(0); *x86 = *x86 | 0x1000u; barrier(0);
+        fuxi_sbu_hex("Q86F1 ", *x86); }
+      { volatile uint32_t *y86 = fuxi_gcc(FUXI_GDSCR_USB30);
+        fuxi_sbu_hex("Q86U0 ", *y86);
+        barrier(0); *y86 = *y86 & ~(1u << 11); barrier(0);
+        fuxi_sbu_hex("Q86U1 ", *y86);
+        barrier(0); *y86 = *y86 | (1u << 11); barrier(0);
+        fuxi_sbu_hex("Q86U2 ", *y86); }
+      if (!up84) fuxi_sbu_log("Q86SOFT "); }
     extern void fuxi_sbu_log(const char *);
     fuxi_sbu_log("Q80G ");
     if (!fuxi_rcg(0x39070, 0)) return 0;
