@@ -538,6 +538,10 @@ static void fuxi_cold_diag(void)
 }
 /* fuxi(73g): 1 = GDSC domains really collapsed, run the clock section. */
 static int fuxi_cold_collapse;
+/* fuxi(89): the GDSC-powered discriminator is blind on this
+* boot shape (ABL powers both domains while the USB stack is
+* still dead) - run the full cold sequence unconditionally. */
+static int fuxi_force89 = 1;
 
 /* The module's copy of the library lives under private names (the kernel
  * already exports the bare names via libFuxiTouchHid.a); see
@@ -758,8 +762,6 @@ static int fuxi_qmp_bringup(void)
     fuxi_sbu_log("Q82C ");
     fuxi_sbu_hex("Q87J1 ", *fuxi_gcc(0x50000u));
     fuxi_sbu_hex("Q87K1 ", *fuxi_gcc(0x50004u));
-    fuxi_gcc_update(0x50000u, 0, 1u);
-    fuxi_gcc_update(0x50004u, 0, 1u);
     fuxi_sbu_hex("Q87J2 ", *fuxi_gcc(0x50000u));
     fuxi_sbu_hex("Q87K2 ", *fuxi_gcc(0x50004u));
     fuxi_sbu_hex("Q87C ", *fuxi_gcc(0x52020u));
@@ -780,11 +782,7 @@ static int fuxi_qmp_bringup(void)
           if (up84) fuxi_sbu_log("Q85DANCE ");
       }
       fuxi_sbu_hex("Q85S1 ", *g84); fuxi_sbu_hex("Q85T1 ", *c84);
-      { volatile uint32_t *x86 = fuxi_gcc(FUXI_GDSCR_PHY);
-        barrier(0); *x86 = *x86 & ~0x1000u; barrier(0);
-        fuxi_sbu_hex("Q86F0 ", *x86);
-        barrier(0); *x86 = *x86 | 0x1000u; barrier(0);
-        fuxi_sbu_hex("Q86F1 ", *x86); }
+      fuxi_sbu_hex("Q86F0 ", *fuxi_gcc(FUXI_GDSCR_PHY));
       { volatile uint32_t *y86 = fuxi_gcc(FUXI_GDSCR_USB30);
         fuxi_sbu_hex("Q86U0 ", *y86);
         barrier(0); *y86 = *y86 & ~(1u << 11); barrier(0);
@@ -869,7 +867,7 @@ static int fuxi_usb_power_on(void)
      * refusal raises spare bit 21 (outside the rung decode) but the
      * ladder keeps climbing so the rest still gets its turn. */
     if (!fuxi_rails_vote()) FUXI_STEP(0x200000u);
-    if (fuxi_cold_collapse) {
+    if (fuxi_force89 || fuxi_cold_collapse) {
     /* fuxi(73f): attempt the collapse-off write but do not let this
      * false gate (bit31 clear even on healthy boots) abort the ladder;
      * USB30 below stays fatal - the core glue lives in its domain. */
@@ -1083,7 +1081,8 @@ static int fuxi_usb_power_on(void)
             uint32_t gdsc_up = (*fuxi_gcc(FUXI_GDSCR_USB30) >> 31) & 1u;
             uint32_t f80_phy_up = (*fuxi_gcc(FUXI_GDSCR_PHY) >> 31) & 1u;
             fuxi_cold_collapse = gdsc_up ? 0 : 1;
-            if (!gdsc_up || (rpt & 0x80u) == 0 || !f80_phy_up)
+            if (fuxi_force89 || !gdsc_up || (rpt & 0x80u) == 0
+                || !f80_phy_up)
                 fuxi_usb_power_on();
         }
     }
