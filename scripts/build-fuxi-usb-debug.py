@@ -1236,6 +1236,24 @@ static int fuxi_usb_power_on(void)
                          + str(dbg_text.count(f98_anchor)))
     dbg_text = dbg_text.replace(f97_anchor, f97_c + f97_anchor, 1)
     dbg_text = dbg_text.replace(f98_anchor, f98_c + f98_anchor, 1)
+    # fuxi(98): RUN_STOP-drop autopsy probes in the shared driver
+    dwc_src98 = staged / "usb/Dwc3.c"
+    dwc_text98 = dwc_src98.read_text()
+    a99_c = '        {\n            /* fuxi(98): did the core accept RUN_STOP or shrug it\n             * off? Eight DCTL+DSTS samples at ~200us spacing. */\n            extern void fuxi_sbu_log(const char *);\n            unsigned s98, w98, sh98;\n            char fl98[2];\n            for (s98 = 0; s98 < 8u; s98++) {\n                uint32_t v98[2];\n                v98[0] = rd(d, DWC3_DCTL);\n                v98[1] = rd(d, DWC3_DSTS);\n                fuxi_sbu_log("Q99A ");\n                for (w98 = 0; w98 < 2u; w98++) {\n                    for (sh98 = 32u; sh98 > 0u; sh98 -= 4u) {\n                        fl98[0] = "0123456789abcdef"[(v98[w98]\n                                                      >> (sh98 - 4u)) & 0xFu];\n                        fl98[1] = \'\\0\'; fuxi_sbu_log(fl98);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n                d->io.delay_us(d->io.cookie, 200);\n            }\n        }\n'
+    b99_c = '        {\n            /* fuxi(98): first-hand snapshot at the refusal\n             * instant; Q78 only ever sees the corpse. */\n            extern void fuxi_sbu_log(const char *);\n            static unsigned q98b;\n            unsigned w98, sh98;\n            char fl98[2];\n            if (q98b < 4u) {\n                uint32_t v98[9];\n                q98b++;\n                v98[0] = (ep << 16) | (cmd & 15u);\n                v98[1] = result;\n                v98[2] = p0; v98[3] = p1; v98[4] = p2;\n                v98[5] = rd(d, DWC3_DCTL);\n                v98[6] = rd(d, DWC3_DSTS);\n                v98[7] = rd(d, DWC3_DEVTEN);\n                v98[8] = rd(d, DWC3_DALEPENA);\n                fuxi_sbu_log("Q99B ");\n                for (w98 = 0; w98 < 9u; w98++) {\n                    for (sh98 = 32u; sh98 > 0u; sh98 -= 4u) {\n                        fl98[0] = "0123456789abcdef"[(v98[w98]\n                                                      >> (sh98 - 4u)) & 0xFu];\n                        fl98[1] = \'\\0\'; fuxi_sbu_log(fl98);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n        }\n'
+    c99_c = '        {\n            /* fuxi(98): bounded event-stream line; silence here\n             * means the cold event-DMA path is dead. */\n            extern void fuxi_sbu_log(const char *);\n            static unsigned q98c;\n            unsigned w98, sh98;\n            char fl98[2];\n            if (q98c < 24u) {\n                uint32_t v98[4];\n                q98c++;\n                v98[0] = event;\n                v98[1] = rd(d, DWC3_GEVNTCOUNT(0));\n                v98[2] = rd(d, DWC3_DALEPENA);\n                v98[3] = rd(d, DWC3_DSTS);\n                fuxi_sbu_log("Q99C ");\n                for (w98 = 0; w98 < 4u; w98++) {\n                    for (sh98 = 32u; sh98 > 0u; sh98 -= 4u) {\n                        fl98[0] = "0123456789abcdef"[(v98[w98]\n                                                      >> (sh98 - 4u)) & 0xFu];\n                        fl98[1] = \'\\0\'; fuxi_sbu_log(fl98);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n        }\n'
+    a99_anchor = '    wr(d, DWC3_DCTL, rd(d, DWC3_DCTL) | DWC3_DCTL_RUN_STOP);\n'
+    b99_anchor = '        trace(d, DWC3_TRACE_COMMAND, (ep << 16) | cmd, result);\n'
+    c99_anchor = '        ret = handle_event(d, event);\n'
+    for name98, anc98 in (('start', a99_anchor), ('cmd-fail', b99_anchor),
+                           ('event', c99_anchor)):
+        if dwc_text98.count(anc98) != 1:
+            raise SystemExit('fuxi(98): ' + name98 + ' anchor count '
+                             + str(dwc_text98.count(anc98)))
+    dwc_text98 = dwc_text98.replace(a99_anchor, a99_anchor + a99_c, 1)
+    dwc_text98 = dwc_text98.replace(b99_anchor, b99_c + b99_anchor, 1)
+    dwc_text98 = dwc_text98.replace(c99_anchor, c99_c + c99_anchor, 1)
+    dwc_src98.write_text(dwc_text98)
     dbg_src.write_text(dbg_text)
 
     defines = [
