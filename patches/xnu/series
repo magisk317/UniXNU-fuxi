@@ -1,9 +1,6 @@
 # Board patch paths, one per line in application order.
 armcpu-platform-sleep-hook.patch
-prelinked-corecrypto-start.patch
 fuxi-source-storage.patch
-fuxi-jetsam-thread-wake-guard.patch
-fuxi-shared-region-size.patch
 fuxi-ios27-bringup.patch
 fuxi-dyld-pager-source-release.patch
 fuxi-watchdog-policy.patch
