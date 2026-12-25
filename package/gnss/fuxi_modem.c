@@ -285,6 +285,7 @@ typedef struct {
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
     uint16_t sup_txn_time;    /* knife-123: the txn of the TIME door's 0x001E request */
     uint32_t gnss_hex_seen;   /* knife-117: wire-evidence hexdump budget spent */
+    uint32_t gnss_rx_seen;    /* knife-125: received-frame hexdump budget spent */
     uint32_t loc_last_log_ms;
     uint32_t loc_pos_count;
     uint32_t loc_sv_count;
@@ -974,6 +975,15 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
     const uint16_t msg_id = loc_rd16(body + 3);
     const uint16_t tlv_len = loc_rd16(body + 5);
     if (7u + (uint32_t)tlv_len > length) return;
+    /* knife-125: every well-formed frame we receive, verbatim, budgeted -
+     * dispatch decides meaning, not visibility. */
+    if (link->gnss_rx_seen < 24u) {
+        link->gnss_rx_seen++;
+        printf("[gnss] RX ctrl=%u msg=0x%04x txn=%u len=%u:", ctrl, msg_id,
+               (unsigned)loc_rd16(body + 1), length);
+        for (uint32_t i = 0; i < length && i < 40u; ++i) printf(" %02x", body[i]);
+        printf("\n");
+    }
     const uint8_t *p = body + 7;
     const uint8_t *end = p + tlv_len;
 
