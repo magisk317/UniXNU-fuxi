@@ -628,6 +628,8 @@ static int fuxi_rails_vote(void) {
 
 static int fuxi_qmp_bringup(void)
 {
+    extern void fuxi_sbu_log(const char *);
+    fuxi_sbu_log("Q81IN ");
     /* fuxi(80): qmp_combo_com_init()+usb_init/power_on() for the cold
      * shape: t79 saw usb3_phy_gdsc collapsed (verdict[3] 0x00001000)
      * and the block dead; the feed inherits PHY power by design, so
@@ -790,6 +792,7 @@ static int fuxi_qmp_bringup(void)
 }
 static int fuxi_usb_power_on(void)
 {
+    extern void fuxi_sbu_log(const char *);
     __atomic_fetch_or(&fuxi_qud_verdict[1], 1u, __ATOMIC_RELEASE); /* fuxi(73u): b0 power_on called */
     if (!fuxi_tcsr_va) return 0;
     __atomic_fetch_or(&fuxi_qud_verdict[1], 2u, __ATOMIC_RELEASE); /* fuxi(73u): b1 tcsr alive */
@@ -804,23 +807,23 @@ static int fuxi_usb_power_on(void)
      * USB30 below stays fatal - the core glue lives in its domain. */
     (void)fuxi_gdsc(FUXI_GDSCR_PHY);
     FUXI_STEP(0x20u);
-    if (!fuxi_gdsc(FUXI_GDSCR_USB30)) return 0;
+    if (!fuxi_gdsc(FUXI_GDSCR_USB30)) { fuxi_sbu_log("Q81F2 "); return 0; }
     FUXI_STEP(0x40u);
     fuxi_bcr_toggle(FUXI_BCR_USB30, 20);
     FUXI_STEP(0x80u);
-    if (!fuxi_rcg(0x3902c, (1u << 8) | 5u)) return 0;
+    if (!fuxi_rcg(0x3902c, (1u << 8) | 5u)) { fuxi_sbu_log("Q81F3 "); return 0; }
     FUXI_STEP(0x100u);
-    if (!fuxi_rcg(0x39044, 0)) return 0;
+    if (!fuxi_rcg(0x39044, 0)) { fuxi_sbu_log("Q81F4 "); return 0; }
     FUXI_STEP(0x200u);
-    if (!fuxi_branch(0x39088)) return 0;
+    if (!fuxi_branch(0x39088)) { fuxi_sbu_log("Q81F5 "); return 0; }
     FUXI_STEP(0x400u);
-    if (!fuxi_branch(0x39018)) return 0;
+    if (!fuxi_branch(0x39018)) { fuxi_sbu_log("Q81F6 "); return 0; }
     FUXI_STEP(0x800u);
-    if (!fuxi_branch(0x3908c)) return 0;
+    if (!fuxi_branch(0x3908c)) { fuxi_sbu_log("Q81F7 "); return 0; }
     FUXI_STEP(0x1000u);
-    if (!fuxi_branch(0x39024)) return 0;
+    if (!fuxi_branch(0x39024)) { fuxi_sbu_log("Q81F8 "); return 0; }
     FUXI_STEP(0x2000u);
-    if (!fuxi_branch(0x39028)) return 0;
+    if (!fuxi_branch(0x39028)) { fuxi_sbu_log("Q81F9 "); return 0; }
     FUXI_STEP(0x4000u);
     } else {
         /* fuxi(73g): ABL left the domains alive - no GDSC writes and no
@@ -843,8 +846,8 @@ static int fuxi_usb_power_on(void)
     fuxi_eusb2_init();
     delay_us(0, 1000);
     FUXI_STEP(0x20000u);
-    if (fuxi_qmp_bringup()) FUXI_STEP(0x40000000u);
-    else FUXI_STEP(0x80000000u);
+    { int r82 = fuxi_qmp_bringup(); fuxi_sbu_log(r82 ? "Q81QOK " : "Q81QTO ");
+      if (r82) FUXI_STEP(0x40000000u); else FUXI_STEP(0x80000000u); }
     fuxi_core_glue();
     return 1;
 }
