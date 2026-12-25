@@ -270,6 +270,10 @@ typedef struct {
     uint32_t loc_retry_at_ms; /* knife-115: backoff deadline for rejected START */
     uint8_t loc_rejects;      /* knife-115: consecutive START rejection counter */
     uint8_t loc_probe;        /* knife-115: next probe variant (0..3 cycling) */
+    uint8_t loc_reg_rejects;  /* knife-117: consecutive REG rejection counter */
+    uint8_t loc_reg_probe;    /* knife-117: next REG probe variant (0..3 cycling) */
+    uint8_t loc_reg_inflight; /* knife-117: variant of the outstanding REG request */
+    uint32_t gnss_hex_seen;   /* knife-117: wire-evidence hexdump budget spent */
     uint32_t loc_last_log_ms;
     uint32_t loc_pos_count;
     uint32_t loc_sv_count;
@@ -669,28 +673,54 @@ static int fuxi_gnss_send_qmi(fuxi_modem_link *link, uint16_t msg_id, const uint
     buf[5] = (uint8_t)(tlv_len & 0xffu);
     buf[6] = (uint8_t)(tlv_len >> 8);
     if (tlv_len) memcpy(buf + 7, tlvs, tlv_len);
+    /* knife-117: wire evidence - the exact QMI payload of the first ten requests. */
+    if (link->gnss_hex_seen < 10u) {
+        link->gnss_hex_seen++;
+        printf("[gnss] TX hex msg=0x%04x txn=%u len=%u:", msg_id, txn, (unsigned)(7u + tlv_len));
+        for (uint32_t i = 0; i < 7u + tlv_len; ++i) printf(" %02x", buf[i]);
+        printf("\n");
+    }
     return qrtr_send_data(&link->qrtr, FUXI_GNSS_LOC_PORT, link->loc_node, link->loc_port, buf, (uint32_t)(7u + tlv_len));
+}
+
+static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned variant)
+{
+    /* QMI_LOC_REG_EVENTS_REQ (0x0021) probe rotation (knife-117). The LOC service
+     * announced version word 0x1001 (version 1 in the low byte by our packing), so
+     * the server may follow a legacy TLV table: the 8-byte mask and the client TLVs
+     * are the modern (libqmi since-1.22/1.40) shape, and a strict legacy parser
+     * answers QMI_ERR_MALFORMED_MSG for them - exactly the t121 signature.
+     * r0 modern (u64 mask + "AFW" + client type) / r1 u64 mask only /
+     * r2 u32 mask only (legacy flavor) / r3 u32 mask + client TLVs.
+     */
+    const int legacy_mask = (variant & 2u) ? 1 : 0;
+    const int with_client = (variant == 0u || variant == 3u);
+    uint8_t tlvs[32];
+    uint16_t off = 0;
+    tlvs[off++] = 0x01;
+    if (legacy_mask) {
+        tlvs[off++] = 4; tlvs[off++] = 0;
+        tlvs[off++] = 0x03; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+    } else {
+        tlvs[off++] = 8; tlvs[off++] = 0;
+        for (unsigned i = 0; i < 8; ++i) tlvs[off++] = (i == 0u) ? 0x03u : 0x00u;
+    }
+    if (with_client) {
+        tlvs[off++] = 0x10; tlvs[off++] = 3; tlvs[off++] = 0;
+        tlvs[off++] = 'A'; tlvs[off++] = 'F'; tlvs[off++] = 'W';
+        tlvs[off++] = 0x11; tlvs[off++] = 4; tlvs[off++] = 0;
+        tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+    }
+    link->loc_reg_inflight = (uint8_t)variant;
+    int rc = fuxi_gnss_send_qmi(link, 0x0021u, tlvs, off);
+    if (rc == 0) printf("[gnss] sent QMI_LOC_REG_EVENTS (mask=0x3 r=%u) to node=%u port=%u\n",
+                        variant, link->loc_node, link->loc_port);
+    return rc;
 }
 
 static int fuxi_gnss_send_reg_events(fuxi_modem_link *link)
 {
-    /* QMI_LOC_REG_EVENTS_REQ (0x0021):
-     * TLV 0x01 (8B LE): eventRegMask = POSITION_REPORT(0x1) | GNSS_SV_INFO(0x2)
-     * TLV 0x10 (3B):    Client String ID = "AFW" (required on SM8550+)
-     * TLV 0x11 (4B LE): Client Type = 1 (QMI_LOC_CLIENT_TYPE_AFW)
-     */
-    uint8_t tlvs[32];
-    uint16_t off = 0;
-    tlvs[off++] = 0x01; tlvs[off++] = 8; tlvs[off++] = 0;
-    uint64_t mask = 0x0000000000000003ull;
-    for (unsigned i = 0; i < 8; ++i) tlvs[off++] = (uint8_t)((mask >> (8 * i)) & 0xffu);
-    tlvs[off++] = 0x10; tlvs[off++] = 3; tlvs[off++] = 0;
-    tlvs[off++] = 'A'; tlvs[off++] = 'F'; tlvs[off++] = 'W';
-    tlvs[off++] = 0x11; tlvs[off++] = 4; tlvs[off++] = 0;
-    tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
-    int rc = fuxi_gnss_send_qmi(link, 0x0021u, tlvs, off);
-    if (rc == 0) printf("[gnss] sent QMI_LOC_REG_EVENTS (mask=0x3, client=AFW) to node=%u port=%u\n", link->loc_node, link->loc_port);
-    return rc;
+    return fuxi_gnss_send_reg_events_variant(link, 0u);
 }
 
 static int fuxi_gnss_send_set_op_mode(fuxi_modem_link *link)
@@ -813,9 +843,21 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
         link->loc_last_tx_ms = now;
         if (fuxi_gnss_send_reg_events(link) == 0) link->loc_state = 1;
     } else if (link->loc_state == 1) {
-        if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u) {
-            link->loc_last_tx_ms = now;
-            (void)fuxi_gnss_send_reg_events(link);
+        if (link->loc_reg_rejects == 0u) {
+            if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u) {
+                link->loc_last_tx_ms = now;
+                (void)fuxi_gnss_send_reg_events(link);
+            }
+        } else if ((int32_t)(now - link->loc_retry_at_ms) >= 0) {
+            /* knife-117: REG was rejected -> backoff (6/12/24/48 s) rotating the
+             * shape variants; the ACK names the variant the server accepted. */
+            const unsigned rv = (unsigned)(link->loc_reg_probe % 4u);
+            if (fuxi_gnss_send_reg_events_variant(link, rv) == 0) {
+                link->loc_last_tx_ms = now;
+                link->loc_reg_probe = (uint8_t)(link->loc_reg_probe + 1u);
+                if (link->loc_reg_rejects < 4u) link->loc_reg_rejects++;
+                link->loc_retry_at_ms = now + (3000u << link->loc_reg_rejects);
+            }
         }
     } else if (link->loc_state == 2) {
         if (link->loc_rejects == 0u) {
@@ -863,10 +905,19 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
         }
         printf("[gnss] QMI_LOC resp 0x%04x txn=%u len=%u result=%u err=%u\n", msg_id, loc_rd16(body + 1), length, result, err);
         if (msg_id == 0x0021u && result == 0u) {
+            printf("[gnss] QMI_LOC REG accepted via r=%u\n", (unsigned)link->loc_reg_inflight);
+            link->loc_reg_rejects = 0u;
+            link->loc_reg_probe = 0u;
             link->loc_last_tx_ms = fuxi_modem_now_ms();
             (void)fuxi_gnss_send_set_op_mode(link);
             fuxi_gnss_send_utc_time(link);
             if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
+        } else if (msg_id == 0x0021u && result != 0u) {
+            /* knife-117: first REG rejection arms the shape ladder (t121: err=1 forever) */
+            if (link->loc_reg_rejects == 0u) {
+                link->loc_reg_rejects = 1u;
+                link->loc_retry_at_ms = fuxi_modem_now_ms() + 6000u;
+            }
         } else if (msg_id == 0x0022u && result == 0u) {
             link->loc_state = 3;
             link->loc_rejects = 0u;
