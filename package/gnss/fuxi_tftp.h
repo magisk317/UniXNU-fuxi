@@ -132,6 +132,14 @@ struct fuxi_tftp_transfer {
     uint64_t limit;       /* how many bytes are left after the seek */
     uint64_t written;     /* how many bytes a writer has sent */
     uint16_t expected;    /* the next block number a writer's data must carry */
+    /* fuxi(133): the slot's silence clock. idle_ms is four retransmission
+       windows of the timeout the client asked (RFC 2347's timeout is the
+       client's retransmission deadline; a server may retire a session that
+       has been quiet through several of them); deadline_ms is when the next
+       waiting request may take the slot over - only on contention, and only
+       after every activity refreshes it. */
+    uint32_t idle_ms;
+    uint32_t deadline_ms;
     uint8_t slot;         /* which of the transfer slots this one is */
     void *handle;         /* the file the board's adapter opened */
     char name[256];       /* the name the modem used, for a write */
@@ -172,6 +180,9 @@ struct fuxi_tftp_state {
    serviceLink loop polls without printing - so these moments are the cadence. */
 extern int printf(const char *fmt, ...);
 extern void fuxi_tftp_counters(uint32_t *out, unsigned count);
+/* fuxi(133): the reap-on-contention below needs the link's millisecond clock
+   (fuxi_modem.c, made non-static by this round's other edit there). */
+extern uint32_t fuxi_modem_now_ms(void);
 static inline void fuxi_tftp_counters_line(const struct fuxi_tftp_state *state, const char *why)
 {
     uint32_t a[6] = {0u, 0u, 0u, 0u, 0u, 0u};
@@ -198,6 +209,12 @@ struct fuxi_tftp_request {
     uint8_t opcode;
     uint8_t wide;          /* the opcode came out of byte 0, not byte 1 */
     uint8_t options;       /* the request carried options */
+    /* fuxi(133): asked-and-accepted marks, per RFC 2347: an OACK carries only
+       the options the client requested and the server is willing to use.
+       tsize (have_tsize), rsize and seek already had such marks. */
+    uint8_t asked_blksize;
+    uint8_t asked_timeoutms;
+    uint8_t asked_wsize;
     char path[256];
     uint32_t path_length;
     uint32_t blksize;
@@ -280,16 +297,17 @@ static inline int fuxi_tftp_parse(const uint8_t *p, uint32_t n, struct fuxi_tftp
         if (!numeric) continue;
         if (name_length == 7u && !memcmp(name, "blksize", 7u)) {
             if (number >= FUXI_TFTP_MIN_BLKSIZE && number <= FUXI_TFTP_MAX_BLKSIZE) {
+                r->asked_blksize = 1u;   /* fuxi(133): asked and accepted: the OACK may echo it */
                 r->blksize = number > FUXI_TFTP_PACKET_BLKSIZE ? FUXI_TFTP_PACKET_BLKSIZE : (uint32_t)number;
             }
         } else if (name_length == 9u && !memcmp(name, "timeoutms", 9u)) {
-            if (number >= 1u && number <= 255000u) r->timeoutms = (uint32_t)number;
+            if (number >= 1u && number <= 255000u) { r->asked_timeoutms = 1u; r->timeoutms = (uint32_t)number; }
         } else if (name_length == 5u && !memcmp(name, "tsize", 5u)) {
             r->have_tsize = 1;
         } else if (name_length == 5u && !memcmp(name, "rsize", 5u)) {
             if (number >= 1u && number <= FUXI_TFTP_MAX_RSIZE) r->rsize = number;
         } else if (name_length == 5u && !memcmp(name, "wsize", 5u)) {
-            if (number >= 1u && number <= 65535u) r->wsize = (uint32_t)number;
+            if (number >= 1u && number <= 65535u) { r->asked_wsize = 1u; r->wsize = (uint32_t)number; }
         } else if (name_length == 4u && !memcmp(name, "seek", 4u)) {
             r->seek = number;
         }
@@ -323,6 +341,15 @@ static inline int fuxi_tftp_put_option(uint8_t *out, uint32_t cap, uint32_t *at,
     return fuxi_tftp_put_number(out, cap, at, value);
 }
 
+/* fuxi(133): would the asked-only OACK carry no option at all? A request that
+   carried only options this server does not accept must not be answered with
+   an optionless OACK: it starts the transfer the way a request with no
+   options starts it. */
+static inline int fuxi_tftp_oack_empty(const struct fuxi_tftp_request *r)
+{
+    return !(r->asked_blksize || r->asked_timeoutms || r->have_tsize || r->asked_wsize || r->rsize || r->seek);
+}
+
 /* Builds the answer that agrees to the options: the OACK.
  *
  * The options go out in the reference's order (umi_modem_tftp.h:73-83): blksize, timeoutms, tsize, wsize,
@@ -333,10 +360,13 @@ static inline uint32_t fuxi_tftp_build_oack(uint8_t *out, uint32_t cap, const st
     uint32_t at = 2u;
     out[0] = 0u;
     out[1] = (uint8_t)FUXI_TFTP_OACK;
-    if (!fuxi_tftp_put_option(out, cap, &at, "blksize", r->blksize)) return 0;
-    if (!fuxi_tftp_put_option(out, cap, &at, "timeoutms", r->timeoutms)) return 0;
+    /* fuxi(133): asked-only. The old shape echoed blksize, timeoutms and wsize
+       whatever the client had asked, inviting it to switch to parameters it
+       never chose. The order stays the reference's (umi_modem_tftp.h:73-83). */
+    if (r->asked_blksize && !fuxi_tftp_put_option(out, cap, &at, "blksize", r->blksize)) return 0;
+    if (r->asked_timeoutms && !fuxi_tftp_put_option(out, cap, &at, "timeoutms", r->timeoutms)) return 0;
     if (r->have_tsize && !fuxi_tftp_put_option(out, cap, &at, "tsize", file_size)) return 0;
-    if (!fuxi_tftp_put_option(out, cap, &at, "wsize", r->wsize)) return 0;
+    if (r->asked_wsize && !fuxi_tftp_put_option(out, cap, &at, "wsize", r->wsize)) return 0;
     if (r->rsize && !fuxi_tftp_put_option(out, cap, &at, "rsize", r->rsize)) return 0;
     if (r->seek && !fuxi_tftp_put_option(out, cap, &at, "seek", r->seek)) return 0;
     return at;
@@ -453,6 +483,9 @@ static inline int fuxi_tftp_answer_ack(struct fuxi_tftp_state *state, struct fux
         memset(t, 0, sizeof *t);
         return 1;
     }
+    /* fuxi(133): an acknowledgement is the modem breathing - the slot's silence
+       clock restarts before the next window goes out. */
+    t->deadline_ms = fuxi_modem_now_ms() + t->idle_ms;
     for (uint32_t block = (uint32_t)acked + 1u; block <= (uint32_t)acked + t->wsize; ++block) {
         if (block > t->blocks) break;
         const int over = fuxi_tftp_send_block(state, t, ops, context, block);
@@ -468,6 +501,33 @@ static inline int fuxi_tftp_answer_ack(struct fuxi_tftp_state *state, struct fux
         if (over) break;   /* the short block ended the transfer */
     }
     return 1;
+}
+
+/* fuxi(133): reap-on-contention. Only ever called when the free-slot scan found
+   none: a slot whose silence deadline has passed is a session the modem gave
+   up on (every acknowledgement or data block refreshed its deadline), and its
+   file is closed here so the waiting request can take the slot. The oldest
+   expired slot goes first. Returns the slot index, or FUXI_TFTP_TRANSFER_SLOTS
+   when every occupied slot is still young - only then does the caller get to
+   answer busy. */
+static inline unsigned fuxi_tftp_reap_expired(struct fuxi_tftp_state *state, const struct fuxi_tftp_ops *ops,
+                                              void *context, uint32_t now)
+{
+    unsigned best = FUXI_TFTP_TRANSFER_SLOTS;
+    for (unsigned i = 0u; i < FUXI_TFTP_TRANSFER_SLOTS; ++i) {
+        const struct fuxi_tftp_transfer *t = &state->transfer[i];
+        if (!t->used) continue;                              /* free: the scan would have taken it */
+        if ((int32_t)(now - t->deadline_ms) < 0) continue;   /* young: off limits */
+        if (best < FUXI_TFTP_TRANSFER_SLOTS && state->transfer[best].deadline_ms <= t->deadline_ms) continue;
+        best = i;
+    }
+    if (best >= FUXI_TFTP_TRANSFER_SLOTS) return best;
+    struct fuxi_tftp_transfer *t = &state->transfer[best];
+    printf("FUXI_TFTP: reap: slot %u (\"%s\") went quiet past its deadline by %u ms; the next request takes the slot\n",
+           best, t->name, (unsigned)(now - t->deadline_ms));
+    if (t->handle && ops->close) ops->close(context, t->handle);
+    memset(t, 0, sizeof *t);
+    return best;
 }
 
 /* Serves one packet that arrived for TFTP.
@@ -515,6 +575,8 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
                run, and the reference does the same (hakios.mpss.c:4214-4236). */
             if (t->writer) {
                 if (block != t->expected) return 0;
+                /* fuxi(133): received data is the writer slot's heartbeat. */
+                t->deadline_ms = fuxi_modem_now_ms() + t->idle_ms;
                 t->expected++;
                 const uint32_t n = length - 4u;
                 if (n && ops->store) ops->store(context, t->name, (uint32_t)strlen(t->name), body + 4u, n);
@@ -570,8 +632,10 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
            own, and rewriting it is not this port's to do. The reference keeps the written file in memory
            for the run as well (hakios.mpss.c:4214-4236). */
         state->writes++;
+        const uint32_t slot_now = fuxi_modem_now_ms();   /* fuxi(133) */
         unsigned slot = 0;
         while (slot < FUXI_TFTP_TRANSFER_SLOTS && state->transfer[slot].used) slot++;
+        if (slot == FUXI_TFTP_TRANSFER_SLOTS) slot = fuxi_tftp_reap_expired(state, ops, context, slot_now);
         if (slot == FUXI_TFTP_TRANSFER_SLOTS) {
             /* fuxi(127): this refusal answers nothing at all - the lens line is the
                only trace that a write found no slot. Behaviour unchanged: no frame. */
@@ -589,6 +653,10 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
         w->port = src_port;
         w->slot = (uint8_t)slot;
         w->expected = 1;
+        /* fuxi(133): four of the client's own timeout windows of grace,
+           refreshed by every block that lands (C12). */
+        w->idle_ms = 4u * r.timeoutms;
+        w->deadline_ms = slot_now + w->idle_ms;
         w->blksize = r.blksize;
         w->wsize = r.wsize;
         /* The name the modem used is kept, so the blocks that follow go under it and a read of the same
@@ -598,7 +666,10 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
             w->name[r.path_length] = 0;
         }
         uint32_t n;
-        if (r.options) {
+        /* fuxi(133): asked-only, with the empty fallback: options that this
+           server accepts none of are answered like no options at all (ACK 0),
+           never an optionless OACK. */
+        if (r.options && !fuxi_tftp_oack_empty(&r)) {
             n = fuxi_tftp_build_oack(out, sizeof out, &r, 0);
         } else {
             n = fuxi_tftp_build_ack(out, sizeof out, 0);
@@ -627,8 +698,10 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
 
     const uint64_t size = ops->size ? ops->size(context, handle) : 0;
 
+    const uint32_t slot_now = fuxi_modem_now_ms();   /* fuxi(133) */
     unsigned slot = 0;
     while (slot < FUXI_TFTP_TRANSFER_SLOTS && state->transfer[slot].used) slot++;
+    if (slot == FUXI_TFTP_TRANSFER_SLOTS) slot = fuxi_tftp_reap_expired(state, ops, context, slot_now);
     if (slot == FUXI_TFTP_TRANSFER_SLOTS) {
         if (ops->close) ops->close(context, handle);
         /* fuxi(127): the lens names the file that every slot could not answer. */
@@ -644,6 +717,14 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
     struct fuxi_tftp_transfer *t = &state->transfer[slot];
     memset(t, 0, sizeof *t);
     t->used = 1;
+    /* fuxi(133): the asked timeout times four, like the writer's slot (C8), and
+       the name kept only so the reap line can name the slot's owner. */
+    t->idle_ms = 4u * r.timeoutms;
+    t->deadline_ms = slot_now + t->idle_ms;
+    if (r.path_length < sizeof t->name) {
+        memcpy(t->name, r.path, r.path_length);
+        t->name[r.path_length] = 0;
+    }
     t->node = src_node;
     t->port = src_port;
     t->slot = (uint8_t)slot;
@@ -656,7 +737,7 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
     t->blocks = fuxi_tftp_blocks(t->limit, t->blksize);
     t->handle = handle;
 
-    if (r.options) {
+    if (r.options && !fuxi_tftp_oack_empty(&r)) {   /* fuxi(133): asked-only, with the empty fallback */
         /* The modem asked for options, so the answer agrees to them and the file itself follows.
            The answer goes out from the transfer's own port, which is what tells the modem which transfer
            it belongs to: the modem sends its acknowledgements and its errors back to the port the
@@ -667,7 +748,8 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
         if (!n) return 0;
         if (!ops->send || ops->send(context, FUXI_TFTP_TRANSFER_PORT_BASE + slot, src_node, src_port, out, n)) return 0;
     } else {
-        /* No options: the first block of the file goes straight out. */
+        /* No options - or none this OACK could echo (fuxi(133)): the first block
+           of the file goes straight out. */
         if (fuxi_tftp_send_block(state, t, ops, context, 1u) < 0) return 0;
     }
     state->reads++;

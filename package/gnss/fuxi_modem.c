@@ -109,8 +109,10 @@ typedef struct {
    found by asking again, because the name service does not announce what appears later. */
 #define kWildcardEveryMs 2000u
 
-/* The milliseconds since the boot, the way the bridge counts them (coachz_baseband.cpp's bb_now_ms). */
-static uint32_t fuxi_modem_now_ms(void)
+/* The milliseconds since the boot, the way the bridge counts them (coachz_baseband.cpp's bb_now_ms).
+ * fuxi(133): non-static now - the TFTP protocol half borrows it for its reap-on-
+   contention deadlines (declared extern in fuxi_tftp.h, like the lens's printf). */
+uint32_t fuxi_modem_now_ms(void)
 {
     uint64_t ticks, ns;
     clock_get_uptime(&ticks);
