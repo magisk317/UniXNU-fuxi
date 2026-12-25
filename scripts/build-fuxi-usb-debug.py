@@ -1180,6 +1180,14 @@ static int fuxi_usb_power_on(void)
     if dbg_text.count('fuxi_miss91(FUX91ADDR)') != 5:
         raise SystemExit('fuxi(91): placeholder remainder != 5')
     dbg_text = dbg_text.replace('fuxi_miss91(FUX91ADDR)', 'fuxi_miss91(address)')
+    f92_def = '/* fuxi(92): glue delay_us refuses usec > 10000 ("1us or 1ms"\n * contract) and raises io_failed while returning unslept - the\n * forced ladder\'s 500ms heartbeats poisoned io_failed upstream of\n * the domain verify (t96: cerr=0, mask=2, zero Q91 lines). Boot-CPU\n * cntpct busy-wait with a fuxi-only contract: no cap, no refusal,\n * no flags. */\nstatic void fuxi_sleep92(uint32_t usec)\n{\n    uint64_t start92, ticks92;\n    if (!usec || !native.status.counter_frequency) return;\n    start92 = counter();\n    ticks92 = native.status.counter_frequency * (uint64_t)usec / 1000000u;\n    while (counter() - start92 < ticks92)\n        __asm__ volatile("yield" ::: "memory");\n}\n\n'
+    if dbg_text.count('static int fuxi_gdsc(uint32_t off)\n') != 1:
+        raise SystemExit('fuxi(92): fuxi_gdsc anchor not unique')
+    dbg_text = dbg_text.replace('static int fuxi_gdsc(uint32_t off)\n', f92_def + 'static int fuxi_gdsc(uint32_t off)\n', 1)
+    for f92_old, f92_new in (('delay_us(0, 500000)', 'fuxi_sleep92(500000)'), ('delay_us(0, 50000)', 'fuxi_sleep92(50000)')):
+        if dbg_text.count(f92_old) != 1:
+            raise SystemExit('fuxi(92): cap-void call site shifted: %s' % f92_old)
+        dbg_text = dbg_text.replace(f92_old, f92_new, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
