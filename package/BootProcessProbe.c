@@ -1068,6 +1068,14 @@ static unsigned g_rx_cached_cnt;
 static void
 sbu_rx_arm(void)
 {
+	/* fuxi(109): Linux qcom_geni_serial_start_rx() (and the 58-era
+	 * pe_serial driver t15 proved) abort any active secondary command
+	 * BEFORE writing START_READ. A doomed pending command swallows the
+	 * burst head: t112/t113 captured only the trailing word (0d 0a) of
+	 * every shot regardless of cadence (knife-108). */
+	if (g_sbu[SBU_STATUS / 4] & SBU_S_ACTIVE) {
+		sbu_abort_s();
+	}
 	g_sbu[SBU_S_IRQ_CLEAR / 4] = g_sbu[SBU_S_IRQ_STATUS / 4];
 	g_sbu[SBU_S_CMD0 / 4] = SBU_START_READ;
 }
