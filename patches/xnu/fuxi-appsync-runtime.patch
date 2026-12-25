@@ -16,7 +16,7 @@
  	}
 +	/* fuxi AppSync (matching UniXNU-sheng): owner-signed copies at original service paths.
 +	 * Mount /usr/lib adapter first so a missing library cannot hide a system executable. */
-+	uint32_t appsync_enabled = 0;
++	uint32_t appsync_enabled = 1;
 +	PE_parse_boot_argn("appsync", &appsync_enabled, sizeof(appsync_enabled));
 +	if (appsync_enabled == 1) {
 +		static const char as_lib_source[] = "/private/var/ngpu/appsync/lib", as_lib_point[] = "/usr/lib";

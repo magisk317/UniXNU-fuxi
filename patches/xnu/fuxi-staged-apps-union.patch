@@ -154,8 +154,8 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +static void
 +native_staged_apps_union(proc_t p, user_addr_t scratch)
 +{
-+	uint32_t enabled = 0;
-+	if (!PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)) || enabled != 1) {
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("owner-staged-apps", &enabled, sizeof(enabled)); if (enabled != 1) {
 +		return;
 +	}
 +	static const char source[] = "/private/var/staged_system_apps", point[] = "/Applications";

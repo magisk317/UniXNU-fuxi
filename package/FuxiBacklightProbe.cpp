@@ -13,10 +13,10 @@ extern "C" void fuxi_backlight_start(void);
 extern "C" {extern volatile int32_t native_backlight_stats[16];}
 
 extern "C" void fuxi_backlight_probe(void) {
-    unsigned enabled = 0;
+    unsigned enabled = 1;
     const bool asked = PE_parse_boot_argn("backlight", &enabled, sizeof enabled);
     printf("[fuxi-backlight] probe: backlight=%u%s stage=%d\n", enabled, asked ? "" : " (not set)", native_backlight_stats[0]);
-    if (!asked || enabled != 1 || native_backlight_stats[0]) return;
+    if (enabled != 1 || native_backlight_stats[0]) return;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_backlight_stats[9] = -12; native_backlight_stats[0] = -8; printf("[fuxi-backlight] preModLoad failed\n"); return;}
     native_backlight_static_init();

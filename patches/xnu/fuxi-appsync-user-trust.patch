@@ -41,7 +41,7 @@ index 0000000..bb89b9f
 +bool
 +appsync_is_user_code(const char *path)
 +{
-+	uint32_t enabled = 0;
++	uint32_t enabled = 1;
 +	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
 +	return enabled == 1 && appsync_user_code_path(path);
 +}
@@ -49,7 +49,7 @@ index 0000000..bb89b9f
 +kern_return_t
 +appsync_trust_user_code(const char *path, const uint8_t cdhash[20], uint8_t hash_type)
 +{
-+	uint32_t enabled = 0;
++	uint32_t enabled = 1;
 +	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
 +	if (enabled != 1 || !appsync_user_code_path(path)) {
 +		return KERN_SUCCESS;
@@ -144,7 +144,7 @@ index 04a4604..86da94e 100644
 +	 * is never an appsync user app, so this never affects one.
 +	 */
 +	if (load_result.platform_binary) {
-+		uint32_t appsync_enabled = 0;
++		uint32_t appsync_enabled = 1;
 +		PE_parse_boot_argn("appsync", &appsync_enabled, sizeof(appsync_enabled));
 +		if (appsync_enabled == 1 && imgp->ip_vp != NULL) {
 +			int as_path_len = MAXPATHLEN;
@@ -205,7 +205,7 @@ index 8ae337d..5702ffb 100644
 +	/* Register installed or staged user code before AMFI queries the cache.
 +	 * cs_blob_init_validated has checked the signature structure and computed
 +	 * this CDHash. VM still verifies executable page hashes when they fault. */
-+	uint32_t appsync_enabled = 0;
++	uint32_t appsync_enabled = 1;
 +	PE_parse_boot_argn("appsync", &appsync_enabled, sizeof(appsync_enabled));
 +	if (appsync_enabled == 1) {
 +		int path_length = MAXPATHLEN;

@@ -272,8 +272,8 @@ index 75816a5..0e222bf 100644
 +{
 +	static int enabled = -1;
 +	if (enabled < 0) {
-+		uint32_t value = 0;
-+		enabled = PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value)) && value == 1;
++		uint32_t value = 1;
++		enabled = !PE_parse_boot_argn("owner-dataprotect", &value, sizeof(value)) || value == 1;
 +	}
 +	mount_t mp = vnode_mount(vp);
 +	return enabled && mp != NULL && !(vfs_flags(mp) & MNT_CPROTECT) && !vfs_isrdonly(mp) &&

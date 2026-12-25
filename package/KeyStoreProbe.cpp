@@ -26,17 +26,17 @@ static volatile int32_t aks_rc[96];
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
-        unsigned value = 0;
-        cached = PE_parse_boot_argn("aks", &value, sizeof(value)) && value == 1;
+        unsigned value = 1;
+        cached = !PE_parse_boot_argn("aks", &value, sizeof(value)) || value == 1;
     }
     return cached == 1;
 }
-// aks-sls=<n> overrides the reported lock state (default 0 = unlocked; 3 = MobileKeyBag's "no passcode").
+// aks-sls=<n> overrides the reported lock state (knife-103 bakes 3 = MobileKeyBag's "no passcode"; aks-sls=0 restores unlocked).
 uint32_t native_aks_lock_state(void) {
     static int cached = -1;
     if (cached < 0) {
-        unsigned value = 0;
-        if (!PE_parse_boot_argn("aks-sls", &value, sizeof(value)) || value > 7) value = 0;
+        unsigned value = 3;
+        if (PE_parse_boot_argn("aks-sls", &value, sizeof(value)) && value > 7) value = 3;
         cached = (int)value;
     }
     return (uint32_t)cached;

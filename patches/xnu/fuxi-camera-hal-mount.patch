@@ -13,8 +13,8 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
  static void
  native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
  {
- 	uint32_t enabled = 0;
- 	if (!PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)) || enabled != 1) {
+ 	uint32_t enabled = 1;
+ 	(void)PE_parse_boot_argn("gpu-addon", &enabled, sizeof(enabled)); if (enabled != 1) {
  		return;
  	}
  	native_gpu_addon_install(p, scratch);
