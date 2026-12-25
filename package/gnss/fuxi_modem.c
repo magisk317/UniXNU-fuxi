@@ -284,7 +284,10 @@ typedef struct {
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
     uint8_t loc_ba_sent;      /* fuxi(141): the 0x00BA claim has been sent (per door address) */
     uint8_t loc_start_pending; /* fuxi(144): burst START refused by the qrtr window - retry standalone */
-    uint8_t loc_lock_step;    /* fuxi(142): PA-window sniper ladder 0=idle 1=GET answered->SET 2=SET answered->GET2 */
+    uint8_t loc_lock_step;    /* fuxi(142): PA sniper ladder - fuxi(147) re-cut: 0=idle 1=GET outstanding 2=SET armed 3=SET outstanding 4=GET2 armed */
+    uint8_t loc_lock_wait;    /* fuxi(147): window refusals on the armed fire; the round gives up at 8 */
+    uint8_t loc_lock_set_sent;/* fuxi(147): this door's SET reached the wire (148 re-arm gate) */
+    uint32_t loc_lock_tx_ms;  /* fuxi(147): ladder-owned fire clock (loc_last_tx_ms stays the REG/START clock) */
     /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
        side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
        named a late answer instead of an unparsed indication. */
@@ -368,6 +371,9 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_ba_sent = 0;  /* fuxi(141): new door address wipes the master seat */
             link->loc_start_pending = 0;  /* fuxi(144): a new door may open a fresh window */
             link->loc_lock_step = 0;  /* fuxi(142): the ladder is per-connect too */
+            link->loc_lock_tx_ms = 0; /* fuxi(147): ladder clock + counters are per-connect too */
+            link->loc_lock_wait = 0;
+            link->loc_lock_set_sent = 0;
             printf("[gnss] LOC available node=%u port=%u instance=%u\n", node, port, instance);
         }
     }
@@ -1049,6 +1055,44 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
     if (!link->loc_found || !link->ready) return;
     const uint32_t now = fuxi_modem_now_ms();
     const bool dispOn = __atomic_load_n(&gGnssDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+    /* fuxi(147): the tick owns the fire (the !dispOn path below returns
+       early - display off never fires either; the step stays armed).
+       One attempt per 300 ms on the LADDER clock. A non-zero rc here is
+       OUR window refusing before the wire: keep the step pending, count
+       it, and after 8 (under the pending-10 wall) give THIS ROUND up
+       honestly - the next REG accept re-arms with a fresh 8 (state 1),
+       and knife-148 sample answers re-arm in state 2. Truthful like
+       knife-145: SENT says how many refusals it ate first, REFUSED says
+       which retry this was. No state machine touch. */
+    if (dispOn && (link->loc_lock_step == 2u || link->loc_lock_step == 4u) &&
+        (uint32_t)(now - link->loc_lock_tx_ms) >= 300u) {
+        link->loc_lock_tx_ms = now;
+        const uint8_t waited = link->loc_lock_wait;
+        const int lrc = (link->loc_lock_step == 2u)
+                            ? fuxi_gnss_send_set_engine_lock(link)
+                            : fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
+        if (lrc == 0) {
+            link->loc_lock_wait = 0u;
+            if (link->loc_lock_step == 2u) {
+                link->loc_lock_set_sent = 1u;
+                link->loc_lock_step = 3u;
+                printf("[gnss] fuxi(147) sniper SET SENT (window-refused %u first) txn=%u\n",
+                       (unsigned)waited, (unsigned)link->loc_txn);
+            } else {
+                link->loc_lock_step = 0u;
+                printf("[gnss] fuxi(147) sniper GET2 SENT (window-refused %u first) - ladder done\n",
+                       (unsigned)waited);
+            }
+        } else if (++link->loc_lock_wait >= 8u) {
+            printf("[gnss] fuxi(147) sniper %s REFUSED x8 by our own window - give up this round\n",
+                   link->loc_lock_step == 2u ? "SET" : "GET2");
+            link->loc_lock_step = 0u;
+            link->loc_lock_wait = 0u;
+        } else {
+            printf("[gnss] fuxi(147) sniper %s REFUSED (window) - tick retry %u/8\n",
+                   link->loc_lock_step == 2u ? "SET" : "GET2", (unsigned)link->loc_lock_wait);
+        }
+    }
     if (!dispOn) {
         if (link->loc_state == 3 || link->loc_state == 2) {
             if (fuxi_gnss_send_stop(link) == 0) {
@@ -1191,10 +1235,13 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             /* fuxi(142): the PA-window sniper. t127: SET answers 67 = PA
                single-slot busy (mpss loc_pa.c:456-463) 18/18 rounds, the
                zero-flip determinism fitting SELF-OCCUPATION (our burst's
-               own GETLOCK holds the slot). SET and its GETLOCK2 proof
-               ride the window that opens when GET ANSWERS - fired from
-               the response arms, not from this burst. */
+               own GETLOCK holds the slot). fuxi(147): the window this
+               rides is freed at resume, not at answers (t128: the
+               response-arm fire died PRE-SEND at 0 ms). This line
+               only arms the ladder; the loc_poll tick owns the fire. */
             link->loc_lock_step = 1u;
+            link->loc_lock_tx_ms = 0u;
+            link->loc_lock_wait = 0u;
             /* fuxi(138): the venus second drug - after the sandwich,
              * before every probe and the first START (their chain:
              * LOCK -> OP_MODE -> NMEA -> ... -> START). */
@@ -1238,16 +1285,22 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
                 link->loc_retry_at_ms = fuxi_modem_now_ms() + 6000u;
             }
         } else if (msg_id == 0x003Bu && link->loc_lock_step == 1u) {
-            /* fuxi(142): sniper step - GET answered (whatever the lock
-               read says): the PA slot just freed. Fire the SET into the
-               open window. dup frames already returned above. */
+            /* fuxi(147): GET answered (whatever the lock read says).
+               What used to fire HERE died pre-send at t128 :1912 - the
+               window is still full at answer time (L6). ARM ONLY; the
+               loc_poll tick fires. dup frames already returned above. */
             link->loc_lock_step = 2u;
-            (void)fuxi_gnss_send_set_engine_lock(link);
-        } else if (msg_id == 0x003Au && link->loc_lock_step == 2u) {
-            /* fuxi(142): SET answered - the zero-write proof GET rides
-               the next open window. Ladder done. */
-            link->loc_lock_step = 0u;
-            (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
+            link->loc_lock_tx_ms = 0u;
+            link->loc_lock_wait = 0u;
+            printf("[gnss] fuxi(147) sniper: GET answered - SET armed for tick\n");
+        } else if (msg_id == 0x003Au && link->loc_lock_step == 3u) {
+            /* fuxi(147): SET answered (step re-keyed: 3=SET was
+               outstanding). The zero-write GET2 proof arms for the
+               tick, same no-fire-in-callback rule. */
+            link->loc_lock_step = 4u;
+            link->loc_lock_tx_ms = 0u;
+            link->loc_lock_wait = 0u;
+            printf("[gnss] fuxi(147) sniper: SET answered - GET2 armed for tick\n");
         }
         return;
     }
