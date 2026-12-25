@@ -698,10 +698,12 @@ static void fuxiUartCmdThread(void *, wait_result_t) {
             char hb[80];
             unsigned ucmd_arm = 0;  /* fuxi(107): S-engine arm bit */
             /* fuxi(106): dual-face + telemetry (sbu state, RX total). The old
-             * heartbeat was SBU-only = invisible on the mbp QUD face. */
+             * heartbeat was SBU-only = invisible on the mbp QUD face.
+             * fuxi(110): arm/rx args were swapped and the r= divisor missed
+             * the knife-108 tick change (150 -> 3000). */
+            unsigned ucmd_st = fuxi_uart_cmd_stats(&ucmd_rx, &ucmd_arm);
             snprintf(hb, sizeof hb, "[fx-hb r=%u] st=%u arm=%u rx=%u\n",
-                     round / 150u, fuxi_uart_cmd_stats(&ucmd_rx, &ucmd_arm), ucmd_rx,
-                     ucmd_arm);
+                     round / 3000u, ucmd_st, ucmd_arm, ucmd_rx);
             printf("%s", hb);
             fuxi_sbu_log(hb);
         }
