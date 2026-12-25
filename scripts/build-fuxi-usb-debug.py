@@ -627,6 +627,20 @@ static int fuxi_rails_vote(void) {
 }
 
 
+static void fuxi_sbu_hex(const char *key, uint32_t v)
+{
+    extern void fuxi_sbu_log(const char *);
+    static const char hx84[] = "0123456789abcdef";
+    unsigned sh84;
+    char hb84[2];
+    hb84[1] = 0;
+    fuxi_sbu_log(key);
+    for (sh84 = 32u; sh84 > 0u; sh84 -= 4u) {
+        hb84[0] = hx84[(v >> (sh84 - 4u)) & 0xFu];
+        fuxi_sbu_log(hb84);
+    }
+    fuxi_sbu_log(" ");
+}
 static int fuxi_qmp_bringup(void)
 {
     extern void fuxi_sbu_log(const char *);
@@ -727,7 +741,26 @@ static int fuxi_qmp_bringup(void)
     fuxi_sbu_log("Q82B ");
     fuxi_bcr_toggle(0x50004, 10);
     fuxi_sbu_log("Q82C ");
-    if (!fuxi_gdsc(FUXI_GDSCR_PHY)) { fuxi_sbu_log("Q82PF "); return 0; }
+    { volatile uint32_t *g84 = fuxi_gcc(FUXI_GDSCR_PHY);
+      unsigned w84;
+      fuxi_sbu_hex("Q83P0 ", *g84);
+      barrier(0); *g84 = *g84 | 1u; barrier(0);
+      delay_us(0, 50);
+      fuxi_sbu_hex("Q83PB ", *g84);
+      barrier(0); *g84 = (*g84 & ~1u) | (1u << 11); barrier(0);
+      if (!fuxi_gcc_wait(FUXI_GDSCR_PHY, 0x80000000u, 0x80000000u,
+                          100000)) {
+          for (w84 = 0; w84 < 500u; w84++) {
+              delay_us(0, 1000); barrier(0);
+              if ((*g84 & 0x80000000u) == 0x80000000u) break;
+          }
+          fuxi_sbu_hex("Q83P1 ", *g84);
+          if (w84 >= 500u) { fuxi_sbu_log("Q82PF "); return 0; }
+          fuxi_sbu_log("Q83OK ");
+      } else {
+          fuxi_sbu_hex("Q83P1 ", *g84);
+          fuxi_sbu_log("Q83QK ");
+      } }
     extern void fuxi_sbu_log(const char *);
     fuxi_sbu_log("Q80G ");
     if (!fuxi_rcg(0x39070, 0)) return 0;
