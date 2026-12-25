@@ -70,13 +70,17 @@
 #define FUXI_IPA_HOST_INSTANCE 1u
 #define FUXI_IPA_HOST_PORT     0x4005u
 
-/* QMI LOC service. libqmi's service space: PDS (legacy position) = 16, LOCATION = 22
-   (0x16) - and the message IDs we speak (0x0021/0x0022/0x0023/0x0038/0x004A) are the
-   LOC service's. knife-116: bind 0x16; 0x10 was PDS and answers our LOC message IDs
-   with the global-table generic errors (3=INTERNAL, 46=GENERAL), which is the whole
-   t115-t120 rejection signature. */
-#define FUXI_GNSS_LOC_SERVICE  0x16u
-#define FUXI_GNSS_PDS_SERVICE  0x10u
+/* QMI service numbers, folklore corrected twice. libqmi's QmiService enum
+   (qmi-enums.h): PDS = 0x06, LOC = 0x10, TIME = 0x16; the LineageOS qrtr name
+   table and healthy-machine dumps agree (LOC always announces version 2, and
+   fuxi's 0x10 carries announce word 2 = version 2 under the kernel's split,
+   qmi_interface.c: version = word & 0xff). The knife-116 note claiming
+   'PDS=16, LOCATION=22' was neither: 0x10 answered our LOC control messages
+   with result=0 all along (t120 read clean), and t122's hexdumps show the
+   0x16 door is TIME - it took only the u32-shaped 0x0021 (its own message)
+   and answered LOC's other ids with err=94/1. */
+#define FUXI_GNSS_LOC_SERVICE  0x10u
+#define FUXI_GNSS_TIME_SERVICE 0x16u
 #define FUXI_GNSS_LOC_PORT     0x4008u
 
 typedef struct {
@@ -273,6 +277,8 @@ typedef struct {
     uint8_t loc_reg_rejects;  /* knife-117: consecutive REG rejection counter */
     uint8_t loc_reg_probe;    /* knife-117: next REG probe variant (0..3 cycling) */
     uint8_t loc_reg_inflight; /* knife-117: variant of the outstanding REG request */
+    uint16_t loc_resp_txn;    /* knife-120: last response txn (first-wins ledger) */
+    uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
     uint32_t gnss_hex_seen;   /* knife-117: wire-evidence hexdump budget spent */
     uint32_t loc_last_log_ms;
     uint32_t loc_pos_count;
@@ -332,8 +338,9 @@ static int fuxi_qrtr_send(void *context, uint32_t src_port, uint32_t dst_node, u
 static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
 {
     fuxi_modem_link *link = (fuxi_modem_link *)context;
-    if (service == FUXI_GNSS_PDS_SERVICE) {
-        printf("[gnss] legacy PDS service 0x10 announced node=%u port=%u instance=%u\n", node, port, instance);
+    if (service == FUXI_GNSS_TIME_SERVICE) {
+        /* Not a GNSS door. t121's err=1 storm is what knocking here looks like. */
+        printf("[gnss] TIME service 0x16 announced node=%u port=%u instance=%u (not LOC)\n", node, port, instance);
     }
     if (service == FUXI_GNSS_LOC_SERVICE) {
         if (!link->loc_found || link->loc_node != node || link->loc_port != port) {
@@ -688,7 +695,7 @@ static int fuxi_gnss_send_qmi(fuxi_modem_link *link, uint16_t msg_id, const uint
     buf[6] = (uint8_t)(tlv_len >> 8);
     if (tlv_len) memcpy(buf + 7, tlvs, tlv_len);
     /* knife-117: wire evidence - the exact QMI payload of the first ten requests. */
-    if (link->gnss_hex_seen < 10u) {
+    if (link->gnss_hex_seen < 16u) {
         link->gnss_hex_seen++;
         printf("[gnss] TX hex msg=0x%04x txn=%u len=%u:", msg_id, txn, (unsigned)(7u + tlv_len));
         for (uint32_t i = 0; i < 7u + tlv_len; ++i) printf(" %02x", buf[i]);
@@ -917,7 +924,15 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             }
             p += n;
         }
-        printf("[gnss] QMI_LOC resp 0x%04x txn=%u len=%u result=%u err=%u\n", msg_id, loc_rd16(body + 1), length, result, err);
+        /* Linux qmi semantics (qmi_interface.c qmi_handle_message): the first
+         * response consumes the transaction; later same-txn ones (the t120 46+3
+         * pair) are evidence, not events. */
+        const uint16_t resp_txn = loc_rd16(body + 1);
+        const int dup = (link->loc_resp_seen != 0u && link->loc_resp_txn == resp_txn);
+        printf("[gnss] QMI_LOC resp 0x%04x txn=%u len=%u result=%u err=%u dup=%u\n", msg_id, resp_txn, length, result, err, dup);
+        if (dup) return;
+        link->loc_resp_seen = 1;
+        link->loc_resp_txn = resp_txn;
         if (msg_id == 0x0021u && result == 0u) {
             printf("[gnss] QMI_LOC REG accepted via r=%u\n", (unsigned)link->loc_reg_inflight);
             link->loc_reg_rejects = 0u;
