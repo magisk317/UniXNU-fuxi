@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT
+// fuxi(111) crashpeek: the kernel prints "ERROR: [proc:pid] FATAL exception ..." for
+// the locationd respawn storm (23 kills in 90 s, same fault VA 0xdac11a30 every time),
+// but the backtraces stay inside the .ips reports under the crash stash, which nothing
+// in this port reads. This root LaunchDaemon watches the windbag roots and prints a
+// compact digest of every watched-process report to stdout - exception / termination /
+// faulting-thread frames / the referenced usedImages - enough to symbolicate host-side
+// against the dyld shared cache. stdout is /dev/console (the fuxi-logdump convention),
+// so the QUD capture carries the lines on the FXLOG face. Seen reports are remembered
+// under /private/var/tmp so a KeepAlive restart never re-dumps; total dumps are capped.
+#import <Foundation/Foundation.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_WATCH 16
+#define MAX_DUMP 40
+#define MAX_FRAMES 24
+#define kSeenFile "/private/var/tmp/fuxi-crashpeek.seen"
+
+static const char *const kDirs[] = {
+    "/private/var/windbag",
+    "/private/var/mobile/Library/Logs/CrashReporter",
+    "/Library/Logs/CrashReporter",
+    NULL,
+};
+
+static char gWatch[MAX_WATCH][48];
+static unsigned gWatchCount;
+static NSMutableSet *gSeen;
+static unsigned gDumps;
+
+static void loadWatch(void)
+{
+    FILE *f = fopen("/private/var/ngpu/etc/crashpeek/processes.txt", "r");
+    char line[64];
+    while (f && fgets(line, sizeof line, f) && gWatchCount < MAX_WATCH) {
+        line[strcspn(line, "\r\n#")] = 0;
+        char *s = line;
+        while (*s == ' ') s++;
+        if (*s) snprintf(gWatch[gWatchCount++], sizeof gWatch[0], "%s", s);
+    }
+    if (f) fclose(f);
+    if (!gWatchCount) snprintf(gWatch[gWatchCount++], sizeof gWatch[0], "locationd");
+}
+
+static BOOL watched(NSString *name)
+{
+    for (unsigned i = 0; i < gWatchCount; i++) {
+        NSString *w = [NSString stringWithUTF8String:gWatch[i]];
+        if ([name rangeOfString:w].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+static NSString *S(id v)
+{
+    if (!v) return @"-";
+    if ([v isKindOfClass:NSString.class]) return v;
+    if ([v respondsToSelector:@selector(description)]) return [v description];
+    return @"-";
+}
+#define SU(x) (S(x).UTF8String)
+
+static unsigned long long N(id v)
+{
+    return [v respondsToSelector:@selector(unsignedLongLongValue)] ? [v unsignedLongLongValue] : 0;
+}
+
+static id jparse(NSString *s)
+{
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+}
+
+static void dumpFrames(NSArray *frames, const char *tag)
+{
+    if (![frames isKindOfClass:NSArray.class]) return;
+    unsigned shown = 0;
+    for (id f in frames) {
+        if (shown++ >= MAX_FRAMES) { printf("[cp] %s ...more\n", tag); break; }
+        printf("[cp] %s%02u img=%llu +0x%llx %s\n", tag, shown - 1,
+               N(f[@"imageIndex"]), N(f[@"imageOffset"]), SU(f[@"symbol"]));
+    }
+}
+
+static void markUsed(NSArray *frames, NSMutableArray *idx)
+{
+    if (![frames isKindOfClass:NSArray.class]) return;
+    unsigned shown = 0;
+    for (id f in frames) {
+        if (shown++ >= MAX_FRAMES) break;
+        NSNumber *i = [f[@"imageIndex"] respondsToSelector:@selector(unsignedLongLongValue)]
+                          ? f[@"imageIndex"] : nil;
+        if (i && ![idx containsObject:i]) [idx addObject:i];
+    }
+}
+
+static void dumpReport(NSString *path, NSString *name)
+{
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!text) { printf("[cp] %s: read failed\n", name.UTF8String); return; }
+    NSRange nl = [text rangeOfString:@"\n"];
+    NSString *head = nl.location == NSNotFound ? text : [text substringToIndex:nl.location];
+    NSString *body = nl.location == NSNotFound ? @"" : [text substringFromIndex:nl.location + 1];
+    NSDictionary *meta = [jparse(head) isKindOfClass:NSDictionary.class] ? jparse(head) : nil;
+    NSDictionary *rep = [jparse(body) isKindOfClass:NSDictionary.class] ? jparse(body) : nil;
+    if (!rep) { printf("[cp] %s: no payload json\n", name.UTF8String); return; }
+
+    printf("[cp] == %.160s ==\n", name.UTF8String);
+    if (meta)
+        printf("[cp] meta bug=%s ts=%s app=%.80s\n", SU(meta[@"bug_type"]), SU(meta[@"timestamp"]),
+               SU(meta[@"app_name"] ?: meta[@"procName"]));
+    NSDictionary *exc = [rep[@"exception"] isKindOfClass:NSDictionary.class] ? rep[@"exception"] : nil;
+    printf("[cp] exc type=%.40s sig=%.20s codes=%.80s\n", SU(exc[@"type"]), SU(exc[@"signal"]),
+           SU(exc[@"codes"]));
+    NSDictionary *term = [rep[@"termination"] isKindOfClass:NSDictionary.class] ? rep[@"termination"] : nil;
+    if (term)
+        printf("[cp] term ns=%.40s code=%.20s flags=%.20s reason=%.80s\n", SU(term[@"namespace"]),
+               SU(term[@"code"]), SU(term[@"flags"]), SU(term[@"reason"]));
+    printf("[cp] vmri=%.160s\n", SU(rep[@"vmRegionInfo"]));
+    if ([rep[@"exceptionReason"] isKindOfClass:NSString.class])
+        printf("[cp] why=%.160s\n", SU(rep[@"exceptionReason"]));
+
+    NSArray *threads = [rep[@"threads"] isKindOfClass:NSArray.class] ? (NSArray *)rep[@"threads"] : nil;
+    NSArray *ui0 = [rep[@"usedImages"] isKindOfClass:NSArray.class] ? (NSArray *)rep[@"usedImages"] : nil;
+    unsigned long long ft = N(rep[@"faultingThread"]);
+    printf("[cp] ft=%llu threads=%lu images=%lu\n", ft,
+           (unsigned long)(threads ? threads.count : 0),
+           (unsigned long)(ui0 ? ui0.count : 0));
+    NSMutableArray *idx = [NSMutableArray new];
+    if (threads && ft < threads.count) {
+        NSDictionary *t = threads[ft];
+        if ([t isKindOfClass:NSDictionary.class]) {
+            printf("[cp] ftq=%.80s\n", SU(t[@"queue"] ?: t[@"name"]));
+            dumpFrames(t[@"frames"], "fr");
+            markUsed(t[@"frames"], idx);
+        }
+    }
+    if (ft != 0 && threads && threads.count > 0) {
+        NSDictionary *t0 = threads[0];
+        if ([t0 isKindOfClass:NSDictionary.class]) {
+            NSArray *f0 = [t0[@"frames"] isKindOfClass:NSArray.class] ? t0[@"frames"] : nil;
+            NSArray *cut = f0 && f0.count > 12 ? [f0 subarrayWithRange:NSMakeRange(0, 12)] : f0;
+            dumpFrames(cut, "t0.");
+            markUsed(cut, idx);
+        }
+    }
+    NSArray *imgs = [rep[@"usedImages"] isKindOfClass:NSArray.class] ? rep[@"usedImages"] : nil;
+    for (NSNumber *i in idx) {
+        unsigned long long k = i.unsignedLongLongValue;
+        if (!imgs || k >= imgs.count) continue;
+        NSDictionary *im = imgs[k];
+        if (![im isKindOfClass:NSDictionary.class]) continue;
+        printf("[cp] im%-3llu base=0x%llx %.160s uuid=%.40s\n", k, N(im[@"base"]),
+               SU(im[@"path"] ?: im[@"name"]), SU(im[@"uuid"]));
+    }
+    fflush(stdout);
+}
+
+static void scanDir(NSString *dir)
+{
+    DIR *d = opendir(dir.UTF8String);
+    if (!d) return;
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_type != DT_REG && de->d_type != DT_UNKNOWN) continue;
+        NSString *n = [NSString stringWithUTF8String:de->d_name];
+        if ([n hasSuffix:@".ips"] && watched(n)) [names addObject:n];
+    }
+    closedir(d);
+    for (NSString *n in [names sortedArrayUsingSelector:@selector(compare:)]) {
+        if ([gSeen containsObject:n]) continue;
+        NSString *p = [dir stringByAppendingPathComponent:n];
+        struct stat st;
+        if (stat(p.UTF8String, &st) != 0) continue;
+        if (time(NULL) - st.st_mtime < 3) continue;  // ReportCrash may still be writing
+        [gSeen addObject:n];
+        FILE *f = fopen(kSeenFile, "a");
+        if (f) { fprintf(f, "%s\n", n.UTF8String); fclose(f); }
+        if (gDumps >= MAX_DUMP) {
+            printf("[cp] cap %u reached, %s noted not dumped\n", MAX_DUMP, n.UTF8String);
+            fflush(stdout);
+            continue;
+        }
+        gDumps++;
+        dumpReport(p, n);
+    }
+}
+
+int main(void)
+{
+    loadWatch();
+    gSeen = [NSMutableSet setWithCapacity:64];
+    NSString *seen = [NSString stringWithContentsOfFile:@kSeenFile encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *line in [seen componentsSeparatedByString:@"\n"])
+        if (line.length) [gSeen addObject:line];
+
+    printf("[cp] armed, watching");
+    for (unsigned i = 0; i < gWatchCount; i++) printf(" %.40s", gWatch[i]);
+    printf(" seen=%lu\n", (unsigned long)gSeen.count);
+    fflush(stdout);
+
+    for (;;) {
+        @autoreleasepool {
+            for (const char *const *D = kDirs; *D; D++) {
+                NSString *root = [NSString stringWithUTF8String:*D];
+                scanDir(root);
+                scanDir([root stringByAppendingPathComponent:@"Analytics"]);
+            }
+        }
+        sleep(15);
+    }
+    return 0;
+}
