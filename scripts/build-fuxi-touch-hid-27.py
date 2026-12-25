@@ -672,7 +672,12 @@ def main():
                 '.globl _native_wifi_ep\n_native_wifi_ep:\n .zero 64',
                 '.globl _native_wifi_mhi\n_native_wifi_mhi:\n .zero 64',
             ],
-            'video': [],
+            'video': [
+                # iokit_rpc.o native_kobj_map_grant (weak_import, but the arm64e
+                # auth_ptr literal strong-refs it): refuse VT map grants while
+                # the codec stack is excluded - nothing to serve.
+                '.globl _native_vt_connect_granted\n_native_vt_connect_granted:\n mov w0, #0\n ret',
+            ],
             'sensors': [
                 '.globl _sns_hid_personalities\n_sns_hid_personalities:\n mov w0, #0\n ret',
                 '.globl _fuxi_sensors_start\n_fuxi_sensors_start:\n ret',
