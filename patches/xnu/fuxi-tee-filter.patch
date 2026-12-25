@@ -8,7 +8,7 @@
  
  extern int      hz;
  
-@@ -48,9 +49,229 @@
+@@ -48,9 +49,230 @@
  
  extern void     KeyboardOpen(void);
  
@@ -42,14 +42,13 @@
 +};
 +
 +static struct fuxi_tee_rule fuxi_tee_rules[] = {
-+	{ "mobileactivationd", 0, 0 },
-+	{ "mobileassetd",      0, 0 },
-+	{ "cameracaptured",    0, 0 },
-+	{ "itunesstored",      0, 0 },
-+	{ "audiomxd",          0, 0 },
-+	{ "accountsd",         0, 0 },
-+	{ "amsaccountsd",      0, 0 },
-+	{ "appleaccountd",     0, 0 },
++	/* t125-refreshed table (fuxi(134)): the t123-era eight families above
++	 * hit ZERO in t125; these three are t125's proven chatter heads
++	 * (SpringBoard idle-timer ~319, backboardd AWRemoteClient ~250,
++	 * amsengagementd no-route ~50). */
++	{ "SpringBoard",       0, 0 },
++	{ "backboardd",        0, 0 },
++	{ "amsengagementd",    0, 0 },
 +};
 +
 +/* substring veto: ANY hit anywhere in the line forbids dropping it.
@@ -147,6 +146,7 @@
 +fuxi_tee_report(void)
 +{
 +	unsigned long top = 0;
++	const char      *topname = "none";
 +	u_int k;
 +	int n;
 +	char out[160];
@@ -154,11 +154,12 @@
 +	for (k = 0; k < sizeof(fuxi_tee_rules) / sizeof(fuxi_tee_rules[0]); k++) {
 +		if (fuxi_tee_rules[k].lines > top) {
 +			top = fuxi_tee_rules[k].lines;
++			topname = fuxi_tee_rules[k].name;
 +		}
 +	}
 +	n = snprintf(out, sizeof(out),
-+	    "TEE: dropped lines=%lu bytes=%lu top=%lu\n",
-+	    fuxi_tee_drop_lines, fuxi_tee_drop_bytes, top);
++	    "TEE: dropped lines=%lu bytes=%lu top=%lu(%s)\n",
++	    fuxi_tee_drop_lines, fuxi_tee_drop_bytes, top, topname);
 +	if (n > 0) {
 +		if (n >= (int)sizeof(out)) {
 +			n = (int)sizeof(out) - 1;
@@ -238,7 +239,7 @@
  	km_tty[0] = ttymalloc();
  	km_tty[0]->t_dev = makedev(12, 0);
  	initialized = 1;
-@@ -360,7 +581,9 @@
+@@ -360,7 +578,9 @@
  		 * already masked.  The tee, the QUD backlog ring and DWC3 are
  		 * 8-bit clean; pass the raw bytes through.  (The typo
  		 * "charatcer" in the deleted comment was Apple's.) */
