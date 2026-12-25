@@ -199,9 +199,13 @@ kernel_args = [
   "qcom-usb-debug=1",
   # fuxi(100): with knife-99 enumerating QUD on cold boots (t104/t105),
   # the knife-72 trade flips back: the control handle is now reachable,
-  # so qcom-usb-ctl=1 returns and fuxi-sbu=1 (BootProcessProbe mirror)
-  # steps out. Net +4 bytes; knife 72 proved this swap fits the gate.
+  # so qcom-usb-ctl=1 returns. fuxi(102): fuxi-sbu=1 returns TOO - t106
+  # proved knife-100's swap killed BOTH uart legs (lazy SBU SE mapping is
+  # gated on fuxi-sbu: BootProcessProbe.c:1245 -> state 2 without it, so
+  # the uart mirror AND the FXRB RX consumer both starve). Owner ruling:
+  # all legs installed. Bluetooth pays the bytes: -12 +11, joined 999.
   "qcom-usb-ctl=1",
+  "fuxi-sbu=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
@@ -214,7 +218,6 @@ kernel_args = [
   # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
   "cpufreq=4",
   "cpufreq-boost=1",
-  "bluetooth=1",
   "appsync=1",
   "thid_should_crash=0",
 ]
