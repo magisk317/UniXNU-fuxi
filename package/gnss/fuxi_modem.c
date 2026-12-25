@@ -283,6 +283,7 @@ typedef struct {
     uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
     uint8_t loc_ba_sent;      /* fuxi(141): the 0x00BA claim has been sent (per door address) */
+    uint8_t loc_lock_step;    /* fuxi(142): PA-window sniper ladder 0=idle 1=GET answered->SET 2=SET answered->GET2 */
     /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
        side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
        named a late answer instead of an unparsed indication. */
@@ -364,6 +365,7 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_state = 0;
             link->loc_last_tx_ms = 0;
             link->loc_ba_sent = 0;  /* fuxi(141): new door address wipes the master seat */
+            link->loc_lock_step = 0;  /* fuxi(142): the ladder is per-connect too */
             printf("[gnss] LOC available node=%u port=%u instance=%u\n", node, port, instance);
         }
     }
@@ -904,11 +906,21 @@ static int fuxi_gnss_send_set_engine_lock(fuxi_modem_link *link)
 {
     /* QMI_LOC_SET_ENGINE_LOCK_REQ (0x003A): TLV 0x01 "Lock Type" (4B LE)
      * = NONE(1). The modem's supported-msgs bitmap claims 0x3A/0x3B
-     * (t125 L1777). */
-    uint8_t tlvs[7];
-    tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
-    tlvs[3] = FUXI_LOC_ENGINE_LOCK_NONE; tlvs[4] = 0; tlvs[5] = 0; tlvs[6] = 0;
-    int rc = fuxi_gnss_send_qmi(link, 0x003Au, tlvs, sizeof tlvs);
+     * (t125 L1777).
+     * fuxi(142): mb009 (SM8450) unlock recipe adds the two client-
+     * config TLVs zeroed - 0x11 (u64) + 0x12 (u64)
+     * (om8450-106.md:1127-1132). The t127 GET 39B read-back shows
+     * clientsConfig=0xffffffffffffffff lockType=4 engineLockState=1
+     * - the factory shape these TLVs are aimed at. */
+    uint8_t tlvs[32];
+    uint16_t off = 0;
+    tlvs[off++] = 0x01; tlvs[off++] = 4; tlvs[off++] = 0;
+    tlvs[off++] = FUXI_LOC_ENGINE_LOCK_NONE; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+    tlvs[off++] = 0x11; tlvs[off++] = 8; tlvs[off++] = 0;
+    for (unsigned i = 0; i < 8u; ++i) tlvs[off++] = 0;
+    tlvs[off++] = 0x12; tlvs[off++] = 8; tlvs[off++] = 0;
+    for (unsigned i = 0; i < 8u; ++i) tlvs[off++] = 0;
+    int rc = fuxi_gnss_send_qmi(link, 0x003Au, tlvs, off);
     if (rc == 0) printf("[gnss] SETLOCK txn=%u\n", (unsigned)link->loc_txn);
     return rc;
 }
@@ -1149,8 +1161,13 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
              * arm matches 0x003A/0x003B, so loc_state cannot move, and
              * START proceeds whatever the answers are. */
             (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK");
-            (void)fuxi_gnss_send_set_engine_lock(link);
-            (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
+            /* fuxi(142): the PA-window sniper. t127: SET answers 67 = PA
+               single-slot busy (mpss loc_pa.c:456-463) 18/18 rounds, the
+               zero-flip determinism fitting SELF-OCCUPATION (our burst's
+               own GETLOCK holds the slot). SET and its GETLOCK2 proof
+               ride the window that opens when GET ANSWERS - fired from
+               the response arms, not from this burst. */
+            link->loc_lock_step = 1u;
             /* fuxi(138): the venus second drug - after the sandwich,
              * before every probe and the first START (their chain:
              * LOCK -> OP_MODE -> NMEA -> ... -> START). */
@@ -1179,6 +1196,17 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
                 link->loc_rejects = 1u;
                 link->loc_retry_at_ms = fuxi_modem_now_ms() + 6000u;
             }
+        } else if (msg_id == 0x003Bu && link->loc_lock_step == 1u) {
+            /* fuxi(142): sniper step - GET answered (whatever the lock
+               read says): the PA slot just freed. Fire the SET into the
+               open window. dup frames already returned above. */
+            link->loc_lock_step = 2u;
+            (void)fuxi_gnss_send_set_engine_lock(link);
+        } else if (msg_id == 0x003Au && link->loc_lock_step == 2u) {
+            /* fuxi(142): SET answered - the zero-write proof GET rides
+               the next open window. Ladder done. */
+            link->loc_lock_step = 0u;
+            (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
         }
         return;
     }
