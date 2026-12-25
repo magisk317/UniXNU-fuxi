@@ -279,11 +279,13 @@ typedef struct {
     uint8_t loc_reg_inflight; /* knife-117: variant of the outstanding REG request */
     uint16_t loc_resp_txn;    /* knife-120: last response txn (first-wins ledger) */
     uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
-    uint32_t time_node;       /* knife-123: the TIME door, announced but not for GNSS */
-    uint32_t time_port;       /* knife-123: its node/port, for the supported-msgs question only */
-    uint8_t time_found;       /* knife-123: the TIME announce has been seen */
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
-    uint16_t sup_txn_time;    /* knife-123: the txn of the TIME door's 0x001E request */
+    /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
+       side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
+       named a late answer instead of an unparsed indication. */
+    uint16_t loc_recent_id[8];
+    uint16_t loc_recent_txn[8];
+    uint8_t loc_recent_n;
     uint32_t gnss_hex_seen;   /* knife-117: wire-evidence hexdump budget spent */
     uint32_t gnss_rx_seen;    /* knife-125: received-frame hexdump budget spent */
     uint32_t loc_last_log_ms;
@@ -346,10 +348,9 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
     fuxi_modem_link *link = (fuxi_modem_link *)context;
     if (service == FUXI_GNSS_TIME_SERVICE) {
         /* Not a GNSS door. t121's err=1 storm is what knocking here looks like.
-         * knife-123: its address is kept for one question only - 0x001E. */
-        link->time_node = node;
-        link->time_port = port;
-        link->time_found = 1;
+         * fuxi(132): the TIME-door 0x001E question is served and answered (t124:
+         * its own door said err=94); the announce is printed, but no address is
+         * kept and no question follows. */
         printf("[gnss] TIME service 0x16 announced node=%u port=%u instance=%u (not LOC)\n", node, port, instance);
     }
     if (service == FUXI_GNSS_LOC_SERVICE) {
@@ -754,6 +755,12 @@ static int fuxi_gnss_send_qmi(fuxi_modem_link *link, uint16_t msg_id, const uint
         for (uint32_t i = 0; i < 7u + tlv_len; ++i) printf(" %02x", buf[i]);
         printf("\n");
     }
+    /* fuxi(132): the ring of recent requests, at the single funnel so no builder
+       can be forgotten. Recorded whether or not the send manages to go: a request
+       that failed to leave can still only be answered by its own msg id. */
+    link->loc_recent_id[link->loc_recent_n & 7u] = msg_id;
+    link->loc_recent_txn[link->loc_recent_n & 7u] = txn;
+    link->loc_recent_n = (uint8_t)(link->loc_recent_n + 1u);
     return qrtr_send_data(&link->qrtr, FUXI_GNSS_LOC_PORT, link->loc_node, link->loc_port, buf, (uint32_t)(7u + tlv_len));
 }
 
@@ -786,22 +793,6 @@ static int fuxi_gnss_get_supported_msgs(fuxi_modem_link *link)
      * byte i/8 is message i). */
     int rc = fuxi_gnss_send_qmi(link, 0x001Eu, (const uint8_t *)"", 0);
     if (rc == 0) printf("[gnss] sent QMI GET_SUPPORTED_MSGS probe (LOC door)\n");
-    return rc;
-}
-
-static int fuxi_gnss_time_supported_msgs(fuxi_modem_link *link)
-{
-    /* The same question to the TIME door, to close the t122 false-ACK anatomy
-     * against TIME's own table. Deliberately its own builder: whatever comes
-     * back is evidence about TIME, never a GNSS state event. */
-    if (!link->time_found) return -1;
-    uint8_t buf[8] = {0x00, 0, 0, 0x1E, 0x00, 0x00, 0x00, 0};
-    uint16_t txn = ++link->loc_txn;
-    if (txn == 0) txn = ++link->loc_txn;
-    buf[1] = (uint8_t)(txn & 0xffu);
-    buf[2] = (uint8_t)(txn >> 8);
-    int rc = qrtr_send_data(&link->qrtr, FUXI_GNSS_LOC_PORT, link->time_node, link->time_port, buf, 7u);
-    if (rc == 0) printf("[gnss] sent QMI GET_SUPPORTED_MSGS probe (TIME door)\n");
     return rc;
 }
 
@@ -1086,7 +1077,7 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             /* knife-123: the answer bodies are the evidence; 0x001E is named by
              * its txn, since both doors answer on the same socket. */
             printf("[gnss] body msg=0x%04x txn=%u%s:%s", msg_id, resp_txn,
-                   resp_txn == link->sup_txn_loc ? " door=LOC" : (resp_txn == link->sup_txn_time ? " door=TIME" : ""),
+                   resp_txn == link->sup_txn_loc ? " door=LOC" : "",
                    length > 7u ? " " : "\n");
             for (uint32_t i = 7u; i < length && i < 7u + 40u; ++i) printf(" %02x", body[i]);
             if (length > 7u) printf("\n");
@@ -1109,8 +1100,6 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             (void)fuxi_gnss_get_service_revision(link);
             (void)fuxi_gnss_get_supported_msgs(link);
             link->sup_txn_loc = link->loc_txn;
-            (void)fuxi_gnss_time_supported_msgs(link);
-            link->sup_txn_time = link->loc_txn;
             (void)fuxi_gnss_send_set_op_mode(link);
             fuxi_gnss_send_utc_time(link);
             if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
@@ -1136,6 +1125,47 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
     }
 
     if (ctrl != 0x04u) return; /* Only handle indications below */
+
+    /* fuxi(132): name the late answers. t124 saw ctrl=0x04 frames wearing the
+       msg ids of our own requests (0x0032 len=21 - a GetServiceRevision body
+       shape; 0x004a; 0x0038): second answers that arrived after the response
+       branch's ledger had moved on. Observation first and only: report the
+       frame, read its result/err the way the 0x02 branch reads it, drop it.
+       The loc_state machine is NOT touched - knife-124's first-wins ledger and
+       the state machine are what the round is being measured against. */
+    {
+        uint8_t late = 0u;
+        uint16_t late_txn = 0u;
+        for (uint8_t i = 0u; i < 8u; ++i) {
+            if (link->loc_recent_id[i] == msg_id && link->loc_recent_txn[i] != 0u) {
+                late = 1u;
+                late_txn = link->loc_recent_txn[i];
+            }
+        }
+        if (late) {
+            printf("[gnss] LATE ANSWER msg=0x%04x txn=%u len=%u treated-as-response (sent txn=%u)\n",
+                   msg_id, (unsigned)loc_rd16(body + 1), length, late_txn);
+            printf("[gnss] late body:");
+            for (uint32_t i = 7u; i < length && i < 7u + 40u; ++i) printf(" %02x", body[i]);
+            printf("\n");
+            const uint8_t *q = body + 7;
+            const uint8_t *qend = body + 7u + tlv_len;
+            uint16_t result = 0xffffu, err = 0xffffu;
+            while (q + 3 <= qend) {
+                const uint8_t tag = q[0];
+                const uint16_t n = loc_rd16(q + 1);
+                q += 3;
+                if (q + n > qend) break;
+                if (tag == 0x02u && n >= 4u) {
+                    result = loc_rd16(q);
+                    err = loc_rd16(q + 2);
+                }
+                q += n;
+            }
+            printf("[gnss] late answer result=%u err=%u\n", result, err);
+            return;
+        }
+    }
 
     if (msg_id == 0x0025u) { /* QMI_LOC_EVENT_GNSS_SV_INFO_IND */
         uint32_t reported = 0, tracked = 0, max_snr_x10 = 0;
