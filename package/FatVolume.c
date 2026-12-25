@@ -186,6 +186,100 @@ int fat_open(FatVolume *v, const char *path, FatFile *file)
     return FatOk;
 }
 
+/* The entry's name for the listing: the long text if one is pending and its checksum
+ * matches this short entry, else the 8.3 name with the dot put back. */
+static void entry_name(LongName *l, const uint8_t *d, char *name, size_t capacity)
+{
+    size_t o = 0;
+    if (l->valid && l->next == 1 && short_sum(d) == l->sum) {
+        size_t n = 0;
+        while (n < (size_t)l->count * 13 && l->text[n]) ++n;
+        if (n > capacity - 1) n = capacity - 1;
+        for (size_t i = 0; i < n; ++i) name[o++] = l->text[i] > 0x7f ? '?' : (char)l->text[i];
+        name[o] = 0;
+        return;
+    }
+    for (unsigned i = 0; i < 8 && d[i] != ' ' && o < capacity - 5; ++i) name[o++] = (char)d[i];
+    if (d[8] != ' ') {
+        name[o++] = '.';
+        for (unsigned i = 8; i < 11 && d[i] != ' '; ++i) name[o++] = (char)d[i];
+    }
+    name[o] = 0;
+}
+
+/* One directory's entries, with find()'s walk and long-name state machine. */
+static void list_one(FatVolume *v, uint32_t cluster, int fixed, FatListFn fn, void *ctx, unsigned *left)
+{
+    uint8_t chunk[512];
+    LongName l;
+    l.valid = 0;
+    uint64_t at = fixed && !v->fat32 ? v->root_offset : 0;
+    uint64_t span = fixed && !v->fat32 ? (uint64_t)v->root_entries * 32 : 0;
+    for (uint32_t walked = 0;;) {
+        if (!(fixed && !v->fat32)) {
+            if (!valid(v, cluster) || walked++ > v->clusters) return;
+            at = cluster_offset(v, cluster);
+            span = v->cluster_bytes;
+        }
+        while (span) {
+            const size_t n = span < sizeof chunk ? (size_t)span : sizeof chunk;
+            if (vread(v, at, chunk, n)) return;
+            for (size_t e = 0; e + 32 <= n; e += 32) {
+                const uint8_t *d = chunk + e;
+                if (!d[0]) return;
+                if (d[0] == 0xe5) { l.valid = 0; continue; }
+                if ((d[11] & 0x3f) == 0x0f) { long_part(&l, d); continue; }
+                if (!(d[11] & 0x08)) {  /* not the volume label */
+                    char name[128];
+                    entry_name(&l, d, name, sizeof name);
+                    fn(ctx, name, le32(d + 28), (d[11] & 0x10) != 0);
+                    if (*left == 0u) return;
+                    --*left;
+                }
+                l.valid = 0;
+            }
+            at += n;
+            span -= n;
+        }
+        if (fixed && !v->fat32) return;
+        uint32_t next;
+        if (next_cluster(v, cluster, &next)) return;
+        if (!valid(v, next)) return;
+        cluster = next;
+    }
+}
+
+int fat_ls(FatVolume *v, const char *path, FatListFn fn, void *context, unsigned max_entries)
+{
+    if (!v || !path || !fn) return FatNotFound;
+    FatFile dir = {0, 0, 1};  /* the root */
+    /* Same path walk as fat_open, so the listed directory is one lookups reach. */
+    while (*path) {
+        while (*path == '/') ++path;
+        size_t n = 0;
+        while (path[n] && path[n] != '/') ++n;
+        if (!n) break;
+        if (!dir.directory) return FatNotDirectory;
+        char part[128];
+        if (n >= sizeof part) return FatNotFound;
+        /* loop copy, not memcpy: this file is C without a string.h contract */
+        for (size_t i = 0; i < n; ++i) part[i] = path[i];
+        part[n] = 0;
+        const int rc = find(v, dir.first_cluster, part, n, &dir);
+        if (rc) return rc;
+        path += n;
+    }
+    if (!dir.directory) return FatNotDirectory;
+    unsigned left = max_entries ? max_entries : 1u;
+    /* find() calls a request fixed when the given cluster is 0, substitutes the
+     * FAT32 root cluster right after, and only takes the root_offset path when
+     * the volume is FAT16. dir.first_cluster 0 is only ever the root. */
+    const int fixed = dir.first_cluster == 0;
+    const uint32_t start = fixed && v->fat32 ? v->root_cluster : dir.first_cluster;
+    list_one(v, start, fixed, fn, context, &left);
+    return FatOk;
+}
+
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length)
 {
     uint8_t *out = to;

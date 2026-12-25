@@ -46,6 +46,11 @@ int fat_mount(FatVolume *v, uint64_t size, FatRead read, void *context);
 /* path: names separated by '/', each matched in any case against the long name, else the 8.3 name ("image/adsp.b00"). */
 int fat_open(FatVolume *v, const char *path, FatFile *file);
 int fat_read(FatVolume *v, const FatFile *file, uint64_t offset, void *to, size_t length);
+/* Lists one directory: fn gets each live entry's best name (long name when it has one,
+ * else the 8.3 name joined with a dot), its size and whether it is a directory. The
+ * walk and its long-name state machine are find()'s, so a listed entry is matchable. */
+typedef void (*FatListFn)(void *context, const char *name, uint32_t size, uint8_t directory);
+int fat_ls(FatVolume *v, const char *path, FatListFn fn, void *context, unsigned max_entries);
 
 #ifdef __cplusplus
 }
