@@ -1216,6 +1216,13 @@ static int fuxi_usb_power_on(void)
         raise SystemExit('fuxi(95): fail() tail anchor count '
                          + str(dbg_text.count(f95_anchor)))
     dbg_text = dbg_text.replace(f95_anchor, f95_c + f95_anchor, 1)
+    # fuxi(96): DCTL L1-resume scrub between stop and restart
+    f96_c = '        /* fuxi(96): scrub the stuck L1 resume request (APPL1RES) and\n         * the LFU residue that knife-95 caught in DCTL bits 23:20;\n         * XFERNOTY means the core is waiting a link state change that\n         * a stuck L1 handover can never deliver. */\n        if (native.usb_va) {\n            volatile uint32_t *d96;\n            uint32_t b96, a96;\n            unsigned sh96;\n            char fl96[2];\n            d96 = (volatile uint32_t *)(uintptr_t)native.usb_va;\n            b96 = d96[0xc704u >> 2];\n            a96 = (b96 & ~0x00f00000u) | 0x00700000u;\n            d96[0xc704u >> 2] = a96;\n            fuxi_sbu_log("Q96 dctl ");\n            for (sh96 = 32u; sh96 > 0u; sh96 -= 4u) {\n                fl96[0] = "0123456789abcdef"[(b96 >> (sh96 - 4u)) & 0xFu];\n                fl96[1] = \'\\0\'; fuxi_sbu_log(fl96);\n            }\n            fuxi_sbu_log(" -> ");\n            for (sh96 = 32u; sh96 > 0u; sh96 -= 4u) {\n                fl96[0] = "0123456789abcdef"[(a96 >> (sh96 - 4u)) & 0xFu];\n                fl96[1] = \'\\0\'; fuxi_sbu_log(fl96);\n            }\n            fuxi_sbu_log("\\n");\n        }\n'
+    f96_anchor = '        fuxi_sleep92(300000);'
+    if dbg_text.count(f96_anchor) != 1:
+        raise SystemExit('fuxi(96): halt-hold anchor count '
+                         + str(dbg_text.count(f96_anchor)))
+    dbg_text = dbg_text.replace(f96_anchor, f96_c + f96_anchor, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
