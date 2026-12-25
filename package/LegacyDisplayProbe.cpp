@@ -679,7 +679,7 @@ static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
     fuxi_sbu_log(pb);
 }
 
-extern "C" unsigned fuxi_uart_cmd_stats(unsigned *rx_total);  // fuxi(106): BootProcessProbe.c
+extern "C" unsigned fuxi_uart_cmd_stats(unsigned *rx_total, unsigned *arm);  // fuxi(106/107)
 
 // fuxi(64): dedicated uart command thread. The scan thread is the known victim of the
 // mid-boot wedges (t23/t25: probe stream dies, trap never fires), so the FXRB pullback
@@ -695,11 +695,13 @@ static void fuxiUartCmdThread(void *, wait_result_t) {
     for (unsigned round = 0;; ++round) {
         fuxi_uart_cmd_poll();
         if ((round % 150) == 149) {
-            char hb[64];
+            char hb[80];
+            unsigned ucmd_arm = 0;  /* fuxi(107): S-engine arm bit */
             /* fuxi(106): dual-face + telemetry (sbu state, RX total). The old
              * heartbeat was SBU-only = invisible on the mbp QUD face. */
-            snprintf(hb, sizeof hb, "[fx-hb r=%u] st=%u rx=%u\n",
-                     round / 150u, fuxi_uart_cmd_stats(&ucmd_rx), ucmd_rx);
+            snprintf(hb, sizeof hb, "[fx-hb r=%u] st=%u arm=%u rx=%u\n",
+                     round / 150u, fuxi_uart_cmd_stats(&ucmd_rx, &ucmd_arm), ucmd_rx,
+                     ucmd_arm);
             printf("%s", hb);
             fuxi_sbu_log(hb);
         }

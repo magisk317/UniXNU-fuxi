@@ -1292,11 +1292,15 @@ static unsigned g_uart_rx_echoes;
  * so the uart-cmd thread's QUD heartbeat can prove RX arrival (t108/t109
  * FXRB silence was undiagnosable: bytes-vs-wiring-vs-thread). */
 static unsigned g_uart_rx_total;
+static unsigned g_uart_hex_left = 40;	/* fuxi(107): cap the hex witness */
 
 unsigned
-fuxi_uart_cmd_stats(unsigned *rx_total)
+fuxi_uart_cmd_stats(unsigned *rx_total, unsigned *arm)
 {
 	*rx_total = g_uart_rx_total;
+	/* fuxi(107): S-engine ACTIVE bit so the QUD heartbeat can see arm
+	 * expiry between the 200 ms polls (t111 corruption/drop split). */
+	*arm = (g_sbu_state == 1 && (g_sbu[SBU_STATUS / 4] & SBU_S_ACTIVE)) ? 1u : 0u;
 	return (unsigned)g_sbu_state;
 }
 
@@ -1325,6 +1329,20 @@ fuxi_uart_cmd_poll(void)
 	}
 	if (n > 0) {
 		g_uart_rx_total += (unsigned)n;	/* fuxi(106) */
+	}
+	/* fuxi(107): raw hex witness of what the SE FIFO really delivered
+	 * (t111: 200 B barrage -> 40 B counted, no match, no printable line). */
+	if (n > 0 && g_uart_hex_left > 0) {
+		char hx[24 * 3 + 16];
+		int off = snprintf(hx, sizeof hx, "[uart-hex]");
+
+		g_uart_hex_left--;
+		for (int i = 0; i < n && off < (int)sizeof(hx) - 4; i++) {
+			off += snprintf(hx + off, sizeof(hx) - off, " %02x", (unsigned char)chunk[i]);
+		}
+		hx[off++] = '\n';
+		hx[off] = '\0';
+		fuxi_emit(hx);
 	}
 
 	for (int i = 0; i < n; i++) {
