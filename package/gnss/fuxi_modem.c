@@ -659,6 +659,20 @@ static uint32_t loc_f32_to_u32_x10(uint32_t bits)
     return val > 999999u ? 999999u : (uint32_t)val;
 }
 
+static uint64_t loc_f64_to_u64_ms(uint64_t bits)
+{
+    /* IEEE754 double -> integer milliseconds (Position Report UTC stamp is gdouble). */
+    if (bits >> 63) return 0;
+    const int exp = (int)((bits >> 52) & 0x7ffu) - 1023;
+    if (exp == 1024) return 0;
+    const uint64_t sig = (bits & 0xfffffffffffffull) | (1ull << 52);
+    const int shift = exp - 52;
+    if (shift > 20) return 0;
+    if (shift >= 0) return sig << shift;
+    if (-shift > 63) return 0;
+    return sig >> (-shift);
+}
+
 static int fuxi_gnss_send_qmi(fuxi_modem_link *link, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
     uint8_t buf[96];
@@ -984,18 +998,23 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             uint16_t n = loc_rd16(p + 1);
             p += 3;
             if (p + n > end) break;
+            /* knife-118: TLV map per libqmi qmi-service-loc.json (0x0024). Old
+             * shape read 0x16/0x17 as altitude (they are Horizontal Confidence /
+             * Reliability), 0x1A as heading (it is Altitude from Ellipsoid) and
+             * 0x1E as the UTC stamp (it is Vertical Reliability; the stamp is 0x25
+             * gdouble). */
             switch (tag) {
             case 0x01u: if (n == 4u) status = loc_rd32(p); break;
             case 0x10u: if (n == 8u) { lat_bits = loc_rd64(p); has_lat = 1; } break;
             case 0x11u: if (n == 8u) { lon_bits = loc_rd64(p); has_lon = 1; } break;
             case 0x12u: if (n == 4u) hacc_bits = loc_rd32(p); break;
-            case 0x16u: if (n == 4u && !has_alt) { alt_bits = loc_rd32(p); has_alt = 1; } break;
-            case 0x17u: if (n == 4u) { alt_bits = loc_rd32(p); has_alt = 1; } break;
             case 0x18u: if (n == 4u) speed_bits = loc_rd32(p); break;
-            case 0x1au: if (n == 4u) heading_bits = loc_rd32(p); break;
+            case 0x1au: if (n == 4u) { alt_bits = loc_rd32(p); has_alt = 1; } break;
+            case 0x1bu: if (n == 4u && !has_alt) { alt_bits = loc_rd32(p); has_alt = 1; } break;
             case 0x1cu: if (n == 4u) vacc_bits = loc_rd32(p); break;
-            case 0x1eu: if (n == 8u) utc_ms = loc_rd64(p); break;
+            case 0x20u: if (n == 4u) heading_bits = loc_rd32(p); break;
             case 0x23u: if (n == 4u) tech = loc_rd32(p); break;
+            case 0x25u: if (n == 8u) utc_ms = loc_f64_to_u64_ms(loc_rd64(p)); break;
             case 0x2cu: if (n >= 1u) sv_used = p[0]; break;
             }
             p += n;
