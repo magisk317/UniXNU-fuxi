@@ -822,12 +822,18 @@ static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned var
     uint8_t tlvs[32];
     uint16_t off = 0;
     tlvs[off++] = 0x01;
+    /* fuxi(137): mask 0x3 -> 0x183 = POSITION_REPORT (0x1, header :364)
+       | GNSS_SV_INFO (0x2, :366) | ENGINE_STATE (0x80, :378)
+       | FIX_SESSION_STATE (0x100, :380). NO 0x4 NMEA bit on purpose: the
+       0x0026 indication is never subscribed - flood-safe by construction.
+       LE bytes: 0x83, 0x01. Mask rides TLV 0x01 exactly like venus :533. */
     if (legacy_mask) {
         tlvs[off++] = 4; tlvs[off++] = 0;
-        tlvs[off++] = 0x03; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+        tlvs[off++] = 0x83; tlvs[off++] = 0x01; tlvs[off++] = 0; tlvs[off++] = 0;
     } else {
         tlvs[off++] = 8; tlvs[off++] = 0;
-        for (unsigned i = 0; i < 8; ++i) tlvs[off++] = (i == 0u) ? 0x03u : 0x00u;
+        for (unsigned i = 0; i < 8; ++i)
+            tlvs[off++] = (i == 0u) ? 0x83u : (i == 1u) ? 0x01u : 0x00u;
     }
     if (with_client) {
         tlvs[off++] = 0x10; tlvs[off++] = 3; tlvs[off++] = 0;
@@ -1298,6 +1304,35 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             }
             q += n;
         }
+    } else if (msg_id == 0x002Bu || msg_id == 0x002Cu) {
+        /* fuxi(137): ENGINE_STATE (0x002B, header :16309) and
+         * FIX_SESSION_STATE (0x002C, :16310) indications - the answer of
+         * REG mask bits 0x80/0x100. Each carries one mandatory u32: read
+         * TLV 0x01 (ind-dialect slot, venus_gnss_probe.c:343) or 0x10
+         * (CAF first-field). FIX_SESSION status is qmiLocSessionStatus -
+         * loc_status_name fits (same 0-7 table as the POS line).
+         * ENGINE_STATE names absent from this CAF copy; libqmi table
+         * 1=OFF 2=ON 3=BEGIN_FIX 4=END_FIX annotated [U].
+         * Observation only - loc_state is NOT touched. */
+        uint32_t stv = 0xFFFFFFFFu;
+        const uint8_t *q = body + 7u;
+        const uint8_t *qend = body + length;
+        while (q + 3 <= qend) {
+            const uint8_t tag = q[0];
+            const uint16_t n = loc_rd16(q + 1);
+            q += 3;
+            if (q + n > qend) break;
+            if ((tag == 0x01u || tag == 0x10u) && n >= 4u && stv == 0xFFFFFFFFu)
+                stv = loc_rd32(q);
+            q += n;
+        }
+        if (msg_id == 0x002Bu)
+            printf("[gnss] LOC ENGINE_STATE ind status=%u (%s)\n", (unsigned)stv,
+                   stv == 1u ? "OFF" : stv == 2u ? "ON" :
+                   stv == 3u ? "BEGIN_FIX" : stv == 4u ? "END_FIX" : "unknown [libqmi U]");
+        else
+            printf("[gnss] LOC FIX_SESSION_STATE ind status=%u(%s)\n", (unsigned)stv,
+                   loc_status_name(stv));
     } else {
         printf("[gnss] LOC indication 0x%04x len=%u (not parsed)\n", msg_id, length);
     }
