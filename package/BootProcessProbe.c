@@ -754,6 +754,18 @@ scan_proc(proc_t p, void *arg)
 	return PROC_RETURNED;
 }
 
+/* fuxi(159): counters carried by the core patch native-4k-signature-hash-cache
+ * (cs_native4k_prepare in ubc_cs_blob_add: whole-file IO_NOCACHE re-reads +
+ * double-pass hashing for F_ADDFILESIGS_RETURN(97) DSC signature attach).
+ * nm-proved symbols in the current kernel.macho. ticks are mach_absolute_time
+ * deltas; the rd/(rd+h) ratio is unit-free, print raw. */
+extern unsigned long cs_native4k_full_blocks;
+extern unsigned long cs_native4k_page_checks;
+extern unsigned long cs_native4k_ready_blobs;
+extern uint64_t cs_native4k_read_ticks;
+extern uint64_t cs_native4k_hash_ticks;
+extern uint64_t cs_native4k_bytes;
+
 void fuxi_stall_diag_tick(unsigned sec);
 
 void
@@ -778,6 +790,34 @@ fuxi_stall_diag_tick(unsigned sec)
 		    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks, g_fsc_roster_suppressed);
 		printf("%s", ln);
 		fuxi_sbu_log(ln);
+	}
+
+	/* fuxi(159): cs scan ladder - print only when any counter moved since
+	 * last print, so the capture shows the per-blob progress of the
+	 * signature-attach sweep aligned with the launchd fd ladder. */
+	{
+		static uint64_t prev_rd, prev_h, prev_b;
+		static unsigned long prev_blk, prev_pg, prev_blb;
+		uint64_t rd = __atomic_load_n(&cs_native4k_read_ticks, __ATOMIC_RELAXED);
+		uint64_t h = __atomic_load_n(&cs_native4k_hash_ticks, __ATOMIC_RELAXED);
+		uint64_t b = __atomic_load_n(&cs_native4k_bytes, __ATOMIC_RELAXED);
+		unsigned long blk = __atomic_load_n(&cs_native4k_full_blocks, __ATOMIC_RELAXED);
+		unsigned long pg = __atomic_load_n(&cs_native4k_page_checks, __ATOMIC_RELAXED);
+		unsigned long blb = __atomic_load_n(&cs_native4k_ready_blobs, __ATOMIC_RELAXED);
+
+		if (rd != prev_rd || h != prev_h || b != prev_b ||
+		    blk != prev_blk || pg != prev_pg || blb != prev_blb) {
+			char ln[160];
+
+			snprintf(ln, sizeof(ln),
+			    "[fuxi-cs t=%us] rd=%llu h=%llu bytes=%llu blocks=%lu pages=%lu blobs=%lu\n",
+			    sec, (unsigned long long)rd, (unsigned long long)h,
+			    (unsigned long long)b, blk, pg, blb);
+			printf("%s", ln);
+			fuxi_sbu_log(ln);
+			prev_rd = rd; prev_h = h; prev_b = b;
+			prev_blk = blk; prev_pg = pg; prev_blb = blb;
+		}
 	}
 
 	/* stall-exit=1: a boot this stuck never recovers (a healthy boot runs ~100 procs by t=35s), so after twelve
