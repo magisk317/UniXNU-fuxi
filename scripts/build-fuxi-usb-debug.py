@@ -722,11 +722,15 @@ static int fuxi_qmp_bringup(void)
     fuxi_bcr_toggle(0x50000, 10);
     fuxi_bcr_toggle(0x50004, 10);
     if (!fuxi_gdsc(FUXI_GDSCR_PHY)) return 0;
+    extern void fuxi_sbu_log(const char *);
+    fuxi_sbu_log("Q80G ");
     if (!fuxi_rcg(0x39070, 0)) return 0;
     if (!fuxi_branch(0x39060)) return 0;
     if (!fuxi_branch(0x39064)) return 0;
+    fuxi_sbu_log("Q80B ");
     fuxi_gcc_update(0x3906c, 0x3u, 0u);
     fuxi_gcc_update(0x39068, 0, 1u);
+    fuxi_sbu_log("Q80M ");
     v80 = q[0x8u >> 2];
     q[0x8u >> 2] = v80 | 1u;
     barrier(0);
@@ -749,20 +753,26 @@ static int fuxi_qmp_bringup(void)
     v80 = q[(0x1c00u + 0x40u) >> 2];
     q[(0x1c00u + 0x40u) >> 2] = v80 | 1u;
     barrier(0);
+    fuxi_sbu_log("Q80D ");
     for (i = 0; i < 48; i++)
         q[(0x1000u + f80_serdes_r[i]) >> 2] = f80_serdes_v[i];
+    fuxi_sbu_log("Q80S ");
     for (i = 0; i < 10; i++) {
         q[(0x1200u + f80_tx_l1_r[i]) >> 2] = f80_tx_l1_v[i];
         q[(0x1600u + f80_tx_l2_r[i]) >> 2] = f80_tx_l2_v[i];
     }
+    fuxi_sbu_log("Q80T ");
     for (i = 0; i < 39; i++) {
         q[(0x1400u + f80_rx_l1_r[i]) >> 2] = f80_rx_l1_v[i];
         q[(0x1800u + f80_rx_l2_r[i]) >> 2] = f80_rx_l2_v[i];
     }
+    fuxi_sbu_log("Q80R ");
     for (i = 0; i < 14; i++)
         q[(0x1c00u + f80_pcs_r[i]) >> 2] = f80_pcs_v[i];
+    fuxi_sbu_log("Q80P ");
     for (i = 0; i < 5; i++)
         q[(0x1f00u + f80_pcs_usb_r[i]) >> 2] = f80_pcs_usb_v[i];
+    fuxi_sbu_log("Q80U ");
     delay_us(0, 20);
     v80 = q[0x1c00u >> 2];
     q[0x1c00u >> 2] = v80 & ~1u;
@@ -770,10 +780,12 @@ static int fuxi_qmp_bringup(void)
     v80 = q[(0x1c00u + 0x44u) >> 2];
     q[(0x1c00u + 0x44u) >> 2] = v80 | 0x3u;
     barrier(0);
+    fuxi_sbu_log("Q80X ");
     for (t80 = 0; t80 < 100; t80++) {
-        if ((q[(0x1c00u + 0x14u) >> 2] & 0x40u) == 0) return 1;
+        if ((q[(0x1c00u + 0x14u) >> 2] & 0x40u) == 0) { fuxi_sbu_log("Q80OK "); return 1; }
         delay_us(0, 1000);
     }
+    fuxi_sbu_log("Q80TO ");
     return 0;
 }
 static int fuxi_usb_power_on(void)
