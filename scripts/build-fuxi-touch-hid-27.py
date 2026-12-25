@@ -261,6 +261,16 @@ def main():
         require(text.count(old) == 1, f'NativeHidInput.cpp sensor patch anchor: {old[:60]}')
         return text.replace(old, new, 1)
 
+    # knife-104 (owner freeze follow-up): touch-hid=1 was baked as the code default
+    # here after knife-103 dropped it from the command line (board 810650f assumed
+    # every consumer was frozen; this digitizer gate was missed and boot-103 t107
+    # booted with zero [fuxi-touch] contacts). Explicit touch-hid still overrides.
+    nhi_src_text = sensor_patch(
+        nhi_src_text,
+        'touchEnabled=PE_parse_boot_argn("touch-hid",&touch,sizeof(touch)) && touch==1;',
+        'touch=1;PE_parse_boot_argn("touch-hid",&touch,sizeof(touch));touchEnabled=touch==1;',
+    )
+
     nhi_src_text = sensor_patch(
         nhi_src_text,
         'class NativeHidInput : public IOHIDDevice {',
