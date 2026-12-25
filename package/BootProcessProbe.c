@@ -4,6 +4,7 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/simple_lock.h>
+#include <kern/lock_rw.h>
 #include <kern/clock.h>
 #include <kern/misc_protos.h>
 #include <machine/machine_routines.h>
@@ -47,7 +48,7 @@ void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 
 #define FUXI_TOP_CPU 5
 #define FUXI_TOP_MEM 5
-#define FUXI_WATCHED 10
+#define FUXI_WATCHED 11
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
 
@@ -73,6 +74,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"iconservicesagent",
 	"lsd",
 	"launchd",  /* fuxi(63): t24 named the black hole = launchd's RPC inbox (114 deep, head kid 0x400000CF frozen). It was the only watched-able prime suspect missing from the table. */
+	"frameworkd",  /* fuxi(158): the RPC middleman every UI proc parks behind */
 };
 
 struct fuxi_prev_thr {
@@ -107,6 +109,7 @@ struct fuxi_watch_row {
 	unsigned threads;
 	unsigned running;
 	unsigned slide;
+	uint64_t exec_base;  /* fuxi(158): lowest executable vm_map entry = PIE load base */
 	/* Main thread (first thread in task->threads) */
 	int has_main;
 	uint64_t main_tid;
@@ -412,6 +415,44 @@ fsc_repeat_gate(uint32_t pid, unsigned which)
  * carries. A hash collision counts as a first sight: the roster never hides a
  * new process to save a line. */
 static uint32_t g_fsc_pid_seen[512];
+/* fuxi(158): lowest executable vm_map entry = the main-executable load base.
+ * atos needs a per-PIE load address: launchd[1] prints task_shared_region_slide
+ * = 0xffffffff (other procs print the real DSC slide, e.g. 0x7448000, and every
+ * DSC-shaped pc in this capture resolves with it) while its parked main pc
+ * (0x100cf36d4 family) sits in launchd's OWN text, not the DSC. try_lock_read
+ * only: a map write-locked by a parked thread yields base=0 instead of wedging
+ * the scan (t31/t32 deref-into-frozen lesson); under the read lock the splay
+ * links are stable and NO user memory is read. Called after task_unlock, on a
+ * vm_map_reference'd map. */
+/* fuxi(158b): the map list walk on the iOS 27 lock model. struct _vm_map
+ * carries an interlock (ilock, lck_rw); entry list unlinking asserts
+ * assert_vm_map_ilk_owned(map, LCK_RW_TYPE_EXCLUSIVE) (vm_map_store.c
+ * unlink_timestamp++ site), so a try-acquired SHARED ilock pins the list
+ * links AND entry liveness. Entry CONTENTS may still shift (bounds-move
+ * without unlink) - fine for a diagnostics-only base. try-lock: never
+ * block the scan; lock-free reads are the house style (t31/t32/t55
+ * deref-into-locked-wedges). Header macros: vm_map_first_entry(map) =
+ * hdr.links.next (address-sorted doubly-linked list), terminator
+ * vm_map_to_entry(map). Called after task_unlock on a referenced map. */
+static uint64_t
+fuxi_exec_base(vm_map_t map)
+{
+	uint64_t base = 0;
+
+	if (!lck_rw_try_lock(&map->ilock, LCK_RW_TYPE_SHARED)) {
+		return 0;
+	}
+	for (vm_map_entry_t e = vm_map_first_entry(map);
+	     e != vm_map_to_entry(map); e = e->vme_next) {
+		if ((e->protection & VM_PROT_EXECUTE) != 0) {
+			base = (uint64_t)e->vme_start;
+			break;
+		}
+	}
+	lck_rw_unlock(&map->ilock, LCK_RW_TYPE_SHARED);
+	return base;
+}
+
 static uint32_t g_fsc_roster_suppressed;
 
 static int
@@ -469,6 +510,7 @@ scan_proc(proc_t p, void *arg)
 		wr->fp_bytes = fp_bytes;
 		wr->threads = total_thr;
 		wr->slide = slide;
+		wr->exec_base = 0;
 		wr->main_peer_pid = -1;
 		wr->msg_peer_pid = -1;
 		wr->prt_tried = 0;
@@ -590,7 +632,7 @@ scan_proc(proc_t p, void *arg)
 					wr->hot_lr = lr;
 					wr->hot_fp = fp;
 				}
-				if (widx == 1 && wr->blk_count < 4 && (trap == 301 || (pri >= 50 && trap != -47))) {
+				if (wr->blk_count < 4 && (trap == 301 || (pri >= 50 && trap != -47))) {  /* fuxi(158): was widx==1 */
 					unsigned bi = wr->blk_count++;
 					wr->blk_tid[bi] = tid;
 					wr->blk_state[bi] = st;
@@ -610,6 +652,9 @@ scan_proc(proc_t p, void *arg)
 		snprintf(cb, sizeof(cb), "[fsc] p=%d collected\n", wr->pid);
 		if (fsc_repeat_gate((uint32_t)wr->pid, 0u))
 			fuxi_emit(cb); /* fuxi(126): 1st, 2nd, 4th, 8th ... sighting */
+		if (map) {
+			wr->exec_base = fuxi_exec_base(map);
+		}
 	}
 
 	if (wr) {
@@ -834,7 +879,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		const uint64_t proc_ms = (gSnap.gen > 1) ? mach_to_ms(w->proc_delta_mach) : 0ULL;
 		const uint64_t main_ms = (gSnap.gen > 1) ? mach_to_ms(w->main_delta_mach) : 0ULL;
 		char ul[400];
-		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx t=%us\n",
+		snprintf(ul, sizeof(ul), "[fuxi-ui] %s[%d] fp=%lluMB thr=%u run=%u dcpu=%llums slide=0x%x | main st=0x%x pri=%d cpu=%llums trap=%lld msg=0x%llx opt=0x%llx dp=0x%x rp=0x%x peer=%s[%d](xr=%d) hint=%u ev=0x%llx pc=0x%llx lr=0x%llx base=0x%llx t=%us\n",
 		    kWatchedProcs[i], w->pid, (unsigned long long)(w->fp_bytes >> 20),
 		    w->threads, w->running, (unsigned long long)proc_ms, w->slide,
 		    w->main_state, w->main_pri, (unsigned long long)main_ms,
@@ -843,7 +888,8 @@ fuxi_stall_diag_tick(unsigned sec)
 		    w->main_dest_port, w->main_rcv_port,
 		    peer_buf, w->main_peer_pid, w->main_xr, w->main_hint,
 		    (unsigned long long)w->main_wait_ev,
-		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr, sec);
+		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr,
+		    (unsigned long long)w->exec_base, sec);
 		fuxi_emit(ul);
 		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
 			char ln[80];
@@ -916,17 +962,16 @@ fuxi_stall_diag_tick(unsigned sec)
 				}
 			}
 		}
-		if (i == 1 && w->blk_count && gSnap.watched[0].present &&
-		    gSnap.watched[0].main_trap == -47 && gSnap.watched[0].main_peer_pid == w->pid) {
+		if (w->blk_count) {  /* fuxi(158): was the SB-parked-on-bbd special gate */
 			for (unsigned bi = 0; bi < w->blk_count; ++bi) {
 				char bb[160];
-				snprintf(bb, sizeof(bb), "[fuxi-ui]   backboardd[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
-				    w->pid, bi, (unsigned long long)w->blk_tid[bi],
+				snprintf(bb, sizeof(bb), "[fuxi-ui]   %s[%d] blk#%u tid=%llu st=0x%x pri=%d trap=%lld pc=0x%llx lr=0x%llx\n",
+				    kWatchedProcs[i], w->pid, bi, (unsigned long long)w->blk_tid[bi],
 				    w->blk_state[bi], w->blk_pri[bi], (long long)w->blk_trap[bi],
 				    (unsigned long long)w->blk_pc[bi], (unsigned long long)w->blk_lr[bi]);
 				fuxi_emit(bb);
 				if (w->blk_fp[bi]) {
-					fuxi_print_user_stack("backboardd-blk", w->pid, w->blk_fp[bi]);
+					fuxi_print_user_stack(kWatchedProcs[i], w->pid, w->blk_fp[bi]);
 				}
 			}
 		}
