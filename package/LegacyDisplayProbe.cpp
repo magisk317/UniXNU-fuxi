@@ -679,6 +679,8 @@ static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
     fuxi_sbu_log(pb);
 }
 
+extern "C" unsigned fuxi_uart_cmd_stats(unsigned *rx_total);  // fuxi(106): BootProcessProbe.c
+
 // fuxi(64): dedicated uart command thread. The scan thread is the known victim of the
 // mid-boot wedges (t23/t25: probe stream dies, trap never fires), so the FXRB pullback
 // and the kernel-liveness heartbeat must NOT ride it. 200 ms poll (knife 66: t27 lost all but 2 bytes of a 35B burst to the
@@ -686,14 +688,19 @@ static void fuxiRoundPulse(unsigned round, unsigned sec, const char *stage) {
 // IS the arm coverage): FXRB lands within ~1 s;
 // the [fx-hb] line every ~30 s distinguishes "kernel alive, scan dead" from total death.
 static void fuxiUartCmdThread(void *, wait_result_t) {
+    unsigned ucmd_rx = 0;  // fuxi(106): heartbeat telemetry scratch
     thread_set_thread_name(current_thread(), "fuxi-uart-cmd");
     fuxi_panic_hook_install();  // earliest thread with a stable context; t<20s panics stay uncaptured
     IOSleep(5000);
     for (unsigned round = 0;; ++round) {
         fuxi_uart_cmd_poll();
         if ((round % 150) == 149) {
-            char hb[48];
-            snprintf(hb, sizeof hb, "[fx-hb r=%u]\n", round / 150u);
+            char hb[64];
+            /* fuxi(106): dual-face + telemetry (sbu state, RX total). The old
+             * heartbeat was SBU-only = invisible on the mbp QUD face. */
+            snprintf(hb, sizeof hb, "[fx-hb r=%u] st=%u rx=%u\n",
+                     round / 150u, fuxi_uart_cmd_stats(&ucmd_rx), ucmd_rx);
+            printf("%s", hb);
             fuxi_sbu_log(hb);
         }
         IOSleep(200);

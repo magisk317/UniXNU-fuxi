@@ -1288,6 +1288,17 @@ fuxi_sbu_log(const char *line)
 static char g_uart_rx_line[64];
 static unsigned g_uart_rx_len;
 static unsigned g_uart_rx_echoes;
+/* fuxi(106): lifetime count of bytes pulled off the SE FIFO + stats accessor
+ * so the uart-cmd thread's QUD heartbeat can prove RX arrival (t108/t109
+ * FXRB silence was undiagnosable: bytes-vs-wiring-vs-thread). */
+static unsigned g_uart_rx_total;
+
+unsigned
+fuxi_uart_cmd_stats(unsigned *rx_total)
+{
+	*rx_total = g_uart_rx_total;
+	return (unsigned)g_sbu_state;
+}
 
 void
 fuxi_uart_cmd_poll(void)
@@ -1311,6 +1322,9 @@ fuxi_uart_cmd_poll(void)
 	}
 	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
 		chunk[n++] = (char)sbu_receive_data();
+	}
+	if (n > 0) {
+		g_uart_rx_total += (unsigned)n;	/* fuxi(106) */
 	}
 
 	for (int i = 0; i < n; i++) {
