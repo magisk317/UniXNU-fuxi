@@ -1196,6 +1196,19 @@ static int fuxi_usb_power_on(void)
             raise SystemExit('fuxi(93): enum-window anchor shifted'
                              ': %s' % f93_old)
         dbg_text = dbg_text.replace(f93_old, f93_new, 1)
+    # fuxi(94): t98 proved the fuxi(75) restart was invisible to the host:
+    # RUN_STOP stayed off ~50ms plus init, under the xhci port
+    # debounce. The host kept its device-13 session, our stop
+    # beheaded its SET_ADDRESS (journal -110 x2, abort -71, the
+    # only connect of the round), and the widened 60s window
+    # opened to a silent bus. Hold the halt 300ms so the port
+    # change debounces and xhci re-enumerates the restarted core.
+    f94_widen = 'fuxi_sleep92(50000);'
+    if dbg_text.count(f94_widen) != 1:
+        raise SystemExit('fuxi(94): Q75 sleep site count shifted')
+    dbg_text = dbg_text.replace(
+        f94_widen,
+        'fuxi_sleep92(300000); /* fuxi(94): visible-to-host restart halt */', 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
