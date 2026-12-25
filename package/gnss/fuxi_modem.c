@@ -815,13 +815,18 @@ static int fuxi_gnss_send_master_client(fuxi_modem_link *link)
 {
     /* fuxi(141): SM7635-recipe master-client claim, shelf-proven byte23bit2
        on our own bitmap. QMI_LOC_REGISTER_MASTER_CLIENT_REQ (0x00BA):
-       ONE mandatory TLV 0x01 u32 key = 0xBAABCDEF (official IDL table,
-       qc-new-location_service_v02.c; wire-proven sm7635-gnss.py:403).
+       ONE mandatory TLV 0x01 u32 key. fuxi(143) re-cut per
+       T127-ANSWERS Q1: t127's 0xBAABCDEF (LOC_CLIENT_MASTER_VALUE,
+       mpss-loc_client.c:92) answered IND status=1 INVALID-KEY = ZERO
+       information (key check precedes the holder check, :3149 vs
+       :3176). This dose carries the second constant in the same table,
+       the TEST key 0xF88FABCD (loc_client.c:93), LE bytes CD FA 88 0F:
+       status=0 then means WE hold the seat, status=2 names it taken.
        FIRST LOC message per mb003 chain (before INFORM/REG). Observation
        only - the chain proceeds whatever the answer is. */
     uint8_t tlvs[7];
     tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
-    tlvs[3] = 0xEF; tlvs[4] = 0xCD; tlvs[5] = 0xAA; tlvs[6] = 0xBA;
+    tlvs[3] = 0xCD; tlvs[4] = 0xFA; tlvs[5] = 0x88; tlvs[6] = 0x0F;
     int rc = fuxi_gnss_send_qmi(link, 0x00BAu, tlvs, sizeof tlvs);
     if (rc == 0) printf("[gnss] MASTER-CLIENT-REQ txn=%u\n", (unsigned)link->loc_txn);
     return rc;
