@@ -837,7 +837,8 @@ static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned var
     }
     if (with_client) {
         tlvs[off++] = 0x10; tlvs[off++] = 3; tlvs[off++] = 0;
-        tlvs[off++] = 'A'; tlvs[off++] = 'F'; tlvs[off++] = 'W';
+        /* fuxi(140): clientStrId must read "HAL" per QC IDL + SM8550 public precedent. */
+        tlvs[off++] = 'H'; tlvs[off++] = 'A'; tlvs[off++] = 'L';
         tlvs[off++] = 0x11; tlvs[off++] = 4; tlvs[off++] = 0;
         tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
     }
