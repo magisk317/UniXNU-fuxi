@@ -282,6 +282,7 @@ typedef struct {
     uint16_t loc_resp_txn;    /* knife-120: last response txn (first-wins ledger) */
     uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
+    uint8_t loc_ba_sent;      /* fuxi(141): the 0x00BA claim has been sent (per door address) */
     /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
        side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
        named a late answer instead of an unparsed indication. */
@@ -362,6 +363,7 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_port = port;
             link->loc_state = 0;
             link->loc_last_tx_ms = 0;
+            link->loc_ba_sent = 0;  /* fuxi(141): new door address wipes the master seat */
             printf("[gnss] LOC available node=%u port=%u instance=%u\n", node, port, instance);
         }
     }
@@ -807,6 +809,22 @@ static const char *loc_status_name(uint32_t s)
     return s < 8u ? n[s] : "UNKNOWN";
 }
 
+static int fuxi_gnss_send_master_client(fuxi_modem_link *link)
+{
+    /* fuxi(141): SM7635-recipe master-client claim, shelf-proven byte23bit2
+       on our own bitmap. QMI_LOC_REGISTER_MASTER_CLIENT_REQ (0x00BA):
+       ONE mandatory TLV 0x01 u32 key = 0xBAABCDEF (official IDL table,
+       qc-new-location_service_v02.c; wire-proven sm7635-gnss.py:403).
+       FIRST LOC message per mb003 chain (before INFORM/REG). Observation
+       only - the chain proceeds whatever the answer is. */
+    uint8_t tlvs[7];
+    tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
+    tlvs[3] = 0xEF; tlvs[4] = 0xCD; tlvs[5] = 0xAA; tlvs[6] = 0xBA;
+    int rc = fuxi_gnss_send_qmi(link, 0x00BAu, tlvs, sizeof tlvs);
+    if (rc == 0) printf("[gnss] MASTER-CLIENT-REQ txn=%u\n", (unsigned)link->loc_txn);
+    return rc;
+}
+
 static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned variant)
 {
     /* QMI_LOC_REG_EVENTS_REQ (0x0021) probe rotation (knife-117). The LOC service
@@ -1025,6 +1043,11 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
     if (link->loc_state == 0) {
         if (link->loc_last_tx_ms && (uint32_t)(now - link->loc_last_tx_ms) < 1000u) return;
         link->loc_last_tx_ms = now;
+        /* fuxi(141): BA rides the same first-connect gate, BEFORE REG
+           (mb003 order). One-shot: the status-2 seat-taken reading only
+           means something if we asked exactly once. */
+        if (!link->loc_ba_sent && fuxi_gnss_send_master_client(link) == 0)
+            link->loc_ba_sent = 1;
         if (fuxi_gnss_send_reg_events(link) == 0) link->loc_state = 1;
     } else if (link->loc_state == 1) {
         if (link->loc_reg_rejects == 0u) {
@@ -1161,6 +1184,42 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
     }
 
     if (ctrl != 0x04u) return; /* Only handle indications below */
+
+    /* fuxi(141): REGISTER_MASTER_CLIENT (0x00BA) indication - intercepted
+       BEFORE the knife-132 ring on purpose: BA rides the send funnel, so
+       it sits in that ring, and a ctrl=4 BA answer would otherwise be
+       swallowed as a generic late answer with no status decode. Official
+       IND shape: one mandatory u32 status - 0=MASTER-GRANTED,
+       1=INVALID-KEY, 2=ALREADY-HAVE-MASTER-CLIENT (seat taken: the
+       internal-owner smoking gun), 3=INTERNAL. Raw frame hex first,
+       always; raw u32 value plus label. loc_state is NOT touched. */
+    if (msg_id == 0x00BAu) {
+        printf("[gnss] MASTER-CLIENT ind body len=%u:", tlv_len);
+        for (uint32_t i = 7u; i < length && i < 7u + 40u; ++i) printf(" %02x", body[i]);
+        printf("\n");
+        uint32_t stv = 0xFFFFFFFFu;
+        const uint8_t *q = body + 7u;
+        const uint8_t *qend = body + length;
+        while (q + 3 <= qend) {
+            const uint8_t tag = q[0];
+            const uint16_t n = loc_rd16(q + 1);
+            q += 3;
+            if (q + n > qend) break;
+            if (tag == 0x01u && n >= 4u && stv == 0xFFFFFFFFu)
+                stv = loc_rd32(q);
+            q += n;
+        }
+        if (stv == 0xFFFFFFFFu)
+            printf("[gnss] MASTER-CLIENT status=none-seen (no TLV 0x01 u32 - not the official IND shape)\n");
+        else
+            printf("[gnss] MASTER-CLIENT status=%u (%s)\n", (unsigned)stv,
+                   stv == 0u ? "MASTER-GRANTED"
+                   : stv == 1u ? "INVALID-KEY"
+                   : stv == 2u ? "ALREADY-HAVE-MASTER-CLIENT-SEAT-TAKEN"
+                   : stv == 3u ? "INTERNAL"
+                   : "UNKNOWN-status");
+        return;
+    }
 
     /* fuxi(132): name the late answers. t124 saw ctrl=0x04 frames wearing the
        msg ids of our own requests (0x0032 len=21 - a GetServiceRevision body
