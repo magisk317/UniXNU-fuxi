@@ -197,11 +197,11 @@ kernel_args = [
   "gpu-addon=1",
   # "usb=1",  # swapped out for the QUD debug console boot (single DWC3 owner); restore when usbmux is wanted (run9 boot.img kept as boot.img.run9)
   "qcom-usb-debug=1",
-  # fuxi(74): qcom-usb-ctl=1 traded for fuxi-sbu=1 - the QUD control
-  # handle is inert on cold rounds (QUD never enumerates = the bug under
-  # study), while the SBU mirror (BootProcessProbe engine) is the only
-  # kernel leg reachable there. Knife 72 trade reversed for this knife.
-  "fuxi-sbu=1",
+  # fuxi(100): with knife-99 enumerating QUD on cold boots (t104/t105),
+  # the knife-72 trade flips back: the control handle is now reachable,
+  # so qcom-usb-ctl=1 returns and fuxi-sbu=1 (BootProcessProbe mirror)
+  # steps out. Net +4 bytes; knife 72 proved this swap fits the gate.
+  "qcom-usb-ctl=1",
   "fuxi-touch=4",
   "offline-hid-input=1",
   "offline-hid-home=1",
