@@ -704,6 +704,28 @@ static int fuxi_gnss_send_qmi(fuxi_modem_link *link, uint16_t msg_id, const uint
     return qrtr_send_data(&link->qrtr, FUXI_GNSS_LOC_PORT, link->loc_node, link->loc_port, buf, (uint32_t)(7u + tlv_len));
 }
 
+static int fuxi_gnss_send_inform_revision(fuxi_modem_link *link)
+{
+    /* QMI_LOC_INFORM_CLIENT_REVISION_REQ (0x0020): TLV 0x01 (u32 LE) =
+     * client revision 4 (Android locClient era; lsv02 IDL minor=4). */
+    uint8_t tlvs[8];
+    uint16_t off = 0;
+    tlvs[off++] = 0x01; tlvs[off++] = 4; tlvs[off++] = 0;
+    tlvs[off++] = 4; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+    int rc = fuxi_gnss_send_qmi(link, 0x0020u, tlvs, off);
+    if (rc == 0) printf("[gnss] sent QMI_LOC_INFORM_CLIENT_REVISION (rev=4)\n");
+    return rc;
+}
+
+static int fuxi_gnss_get_service_revision(fuxi_modem_link *link)
+{
+    /* QMI_LOC_GET_SERVICE_REVISION_REQ (0x0032), no request TLVs: whichever
+     * door answers with a revision IS the LOC service (identity question). */
+    int rc = fuxi_gnss_send_qmi(link, 0x0032u, (const uint8_t *)"", 0);
+    if (rc == 0) printf("[gnss] sent QMI_LOC_GET_SERVICE_REVISION probe\n");
+    return rc;
+}
+
 static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned variant)
 {
     /* QMI_LOC_REG_EVENTS_REQ (0x0021) probe rotation (knife-117). The LOC service
@@ -938,6 +960,8 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_reg_rejects = 0u;
             link->loc_reg_probe = 0u;
             link->loc_last_tx_ms = fuxi_modem_now_ms();
+            (void)fuxi_gnss_send_inform_revision(link);
+            (void)fuxi_gnss_get_service_revision(link);
             (void)fuxi_gnss_send_set_op_mode(link);
             fuxi_gnss_send_utc_time(link);
             if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
