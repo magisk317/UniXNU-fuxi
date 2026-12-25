@@ -1254,6 +1254,16 @@ static int fuxi_usb_power_on(void)
     dwc_text98 = dwc_text98.replace(b99_anchor, b99_c + b99_anchor, 1)
     dwc_text98 = dwc_text98.replace(c99_anchor, c99_c + c99_anchor, 1)
     dwc_src98.write_text(dwc_text98)
+    # fuxi(99): force-release ep0/ep1 SETUP-phase resources on reset
+    dwc_src99 = staged / "usb/Dwc3.c"
+    dwc_text99 = dwc_src99.read_text()
+    e99_c = '        {\n            /* fuxi(99): Linux dwc3_gadget_reset_tracking force-ends\n             * every in-flight transfer on bus reset; this file\n             * skipped SETUP phase, orphaning the armed SETUP\n             * resource so the next ep0 STARTTRANSFER died CmdSts=1\n             * (t103 Q99B/Q95 corpse). Best-effort FORCERM. */\n            extern void fuxi_sbu_log(const char *);\n            static unsigned q99n;\n            unsigned w99, sh99;\n            char fl99[2];\n            uint32_t v99[6];\n            v99[0] = (uint32_t)d->active[0] |\n                     ((uint32_t)d->active[1] << 8);\n            v99[1] = d->resource[0];\n            if (d->active[0])\n                ep_command(d, 0, DWC3_DEPCMD_ENDTRANSFER |\n                           DWC3_DEPCMD_HIPRI_FORCERM |\n                           DWC3_DEPCMD_PARAM(d->resource[0]),\n                           0, 0, 0);\n            if (d->active[1])\n                ep_command(d, 1, DWC3_DEPCMD_ENDTRANSFER |\n                           DWC3_DEPCMD_HIPRI_FORCERM |\n                           DWC3_DEPCMD_PARAM(d->resource[1]),\n                           0, 0, 0);\n            if (q99n < 4u) {\n                q99n++;\n                v99[2] = rd(d, DWC3_DEPCMD(0));\n                v99[3] = rd(d, DWC3_DEPCMD(1));\n                v99[4] = rd(d, DWC3_DCTL);\n                v99[5] = rd(d, DWC3_DSTS);\n                fuxi_sbu_log("Q99E ");\n                for (w99 = 0; w99 < 6u; w99++) {\n                    for (sh99 = 32u; sh99 > 0u; sh99 -= 4u) {\n                        fl99[0] = "0123456789abcdef"[(v99[w99]\n                                                      >> (sh99 - 4u)) & 0xFu];\n                        fl99[1] = \'\\0\'; fuxi_sbu_log(fl99);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n        }\n'
+    e99_anchor = '        for (i = 0; i < EP_COUNT; i++) d->active[i] = 0;\n'
+    if dwc_text99.count(e99_anchor) != 1:
+        raise SystemExit('fuxi(99): anchor count '
+                         + str(dwc_text99.count(e99_anchor)))
+    dwc_text99 = dwc_text99.replace(e99_anchor, e99_c + e99_anchor, 1)
+    dwc_src99.write_text(dwc_text99)
     dbg_src.write_text(dbg_text)
 
     defines = [
