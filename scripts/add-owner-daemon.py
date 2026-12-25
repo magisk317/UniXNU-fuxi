@@ -9,7 +9,11 @@ as one more trust module. This script does exactly that in one pass, reusing bui
 merge/sign/verify code so the byte shapes match what boot expects.
 
 usage: add-owner-daemon.py ADDON_IN ADDON_OUT TRUST_IN TRUST_OUT STAGED_DIR
-STAGED_DIR holds bin/ (mach-o executables) and daemons/*.plist (org.unixnu.* labels)."""
+                            [--override LABEL:FIELD=VALUE]...
+STAGED_DIR holds bin/ (mach-o executables) and daemons/*.plist (org.unixnu.* labels).
+--override patches one OS job already in the cache, with the same field whitelist
+build-boot-runtime.merge_launchd_cache enforces (UserName, EnableTransactions,
+EnablePressuredExit, ThrottleInterval)."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -25,14 +29,37 @@ def load(name, path):
 
 
 def main():
-    if len(sys.argv) != 6:
+    fields = {'UserName': str, 'EnableTransactions': bool, 'EnablePressuredExit': bool,
+              'ThrottleInterval': int}
+    positional, overrides = [], {}
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == '--override':
+            i += 1
+            if i >= len(args) or ':' not in args[i] or '=' not in args[i]:
+                sys.exit('override wants LABEL:FIELD=VALUE, got: ' + args[i])
+            label, kv = args[i].split(':', 1)
+            key, raw = kv.split('=', 1)
+            if key not in fields:
+                sys.exit('override field not whitelisted: ' + key)
+            value = raw if key != 'UserName' else raw
+            if key == 'EnableTransactions' or key == 'EnablePressuredExit':
+                value = raw == 'true'
+            elif key == 'ThrottleInterval':
+                value = int(raw)
+            overrides.setdefault(label, {})[key] = value
+        else:
+            positional.append(args[i])
+        i += 1
+    if len(positional) != 5:
         sys.exit(__doc__)
-    addon_in, addon_out, trust_in, trust_out = map(Path, sys.argv[1:5])
-    stage = Path(sys.argv[5]).resolve()
+    addon_in, addon_out, trust_in, trust_out = map(Path, positional[:4])
+    stage = Path(positional[4]).resolve()
     bindir, daemons = stage / 'bin', stage / 'daemons'
     jobs = sorted(daemons.glob('*.plist'))
-    if not bindir.is_dir() or not jobs:
-        sys.exit('staged dir needs bin/ and daemons/*.plist: ' + str(stage))
+    if not bindir.is_dir() or (not jobs and not overrides):
+        sys.exit('staged dir needs bin/ and daemons/*.plist (or --override): ' + str(stage))
 
     unixnu = BOARD.parent / 'UniXNU' / 'scripts'
     br = load('build_boot_runtime', unixnu / 'build-boot-runtime.py')
@@ -58,6 +85,13 @@ def main():
             continue
         merged['LaunchDaemons'][key] = job
         print('merging: ' + key)
+    for label, changes in overrides.items():
+        matches = [j for j in merged['LaunchDaemons'].values() if j.get('Label') == label]
+        if len(matches) != 1:
+            sys.exit(f'expected one cached OS job for {label}, found {len(matches)}')
+        before = {k: matches[0].get(k) for k in changes}
+        matches[0].update(changes)
+        print('override:', label, before, '->', changes)
     # merge_launchd_cache asserts against the source, so write the merged dict back with the
     # same serializer it uses, then detached-sign like sign_launchd_cache does.
     import plistlib as _p
