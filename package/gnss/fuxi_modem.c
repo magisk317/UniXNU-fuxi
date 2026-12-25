@@ -1239,7 +1239,10 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             }
             p += n;
         }
-        const uint32_t valid = (status == 0u && has_lat && has_lon) ? 1u : 0u;
+        /* fuxi(135): SUCCESS=0 but a healthy ongoing session streams
+         * IN_PROGRESS=1 WITH coordinates (lemonadep public log verdict);
+         * valid=(status==0) would leave us blind in a winning round. */
+        const uint32_t valid = (status <= 1u && has_lat && has_lon) ? 1u : 0u;
         const uint32_t was_valid = link->gnss_fix.valid;
         link->loc_pos_count++;
         link->gnss_fix.version = 1;
