@@ -239,6 +239,7 @@ static vm_offset_t fuxi_spmi_core_va, fuxi_spmi_cnfg_va;
 #define FUXI_RPMH_TCS 2u
 #define FUXI_RPMH_TCS_BASE 0xd00u
 static vm_offset_t fuxi_rsc_va, fuxi_cmdb_va;
+static vm_offset_t fuxi_gcc_hi_va; /* fuxi(88): GCC bytes 0x40000..0x5ffff */
 static volatile uint32_t *fuxi_spmi_obs, *fuxi_spmi_chn;
 /* Boot-freeze telemetry: the QUD-V box keeps redrawing verdict[6] for
  * 130s, so if a register access dies the ladder freezes at the last
@@ -247,6 +248,14 @@ static volatile uint32_t *fuxi_spmi_obs, *fuxi_spmi_chn;
 
 static volatile uint32_t *fuxi_gcc(uint32_t off)
 {
+    /* fuxi(88): native.gcc_va spans only QUD_GCC_BYTES =
+     * 0x40000; the USB3-PHY GDSC/BCRs at 0x50xxx live past
+     * its tail (Linux gcc node: 0x1f4200). t87-t91 saw that
+     * as a per-register "write lock" - it was adjacent VA. */
+    if (off >= 0x40000u && fuxi_gcc_hi_va) {
+        return (volatile uint32_t *)(uintptr_t)
+            (fuxi_gcc_hi_va + (off - 0x40000u));
+    }
     return (volatile uint32_t *)(uintptr_t)(native.gcc_va + off);
 }
 static void fuxi_gcc_update(uint32_t off, uint32_t clear, uint32_t set)
@@ -736,6 +745,10 @@ static int fuxi_qmp_bringup(void)
     va = ml_io_map((vm_offset_t)0x088e8000u, 0x3000u);
     if (!va) { fuxi_sbu_log("Q82MF "); return 0; }
     q = (volatile uint32_t *)(uintptr_t)va;
+    fuxi_sbu_hex("Q88M ", (uint32_t)((unsigned long long)
+        fuxi_gcc_hi_va >> 32));
+    fuxi_sbu_hex("Q88N ", (uint32_t)(unsigned long long)
+        fuxi_gcc_hi_va);
     fuxi_sbu_hex("Q87J0 ", *fuxi_gcc(0x50000u));
     fuxi_sbu_hex("Q87K0 ", *fuxi_gcc(0x50004u));
     fuxi_sbu_log("Q82A ");
@@ -947,6 +960,10 @@ static int fuxi_usb_power_on(void)
     fuxi_spmi_cnfg_va = ml_io_map((vm_offset_t)FUXI_SPMI_CNFG, 0x2000u);
     fuxi_rsc_va = ml_io_map((vm_offset_t)FUXI_RSC_BASE, 0x10000u);
     fuxi_cmdb_va = ml_io_map((vm_offset_t)FUXI_CMDB_BASE, FUXI_CMDB_BYTES);
+    /* fuxi(88): second window for the GCC tail so the
+     * USB3-PHY GDSC (0x50018) and BCRs are really mapped. */
+    fuxi_gcc_hi_va = ml_io_map((vm_offset_t)QUSB_GCC_BASE
+        + 0x40000u, 0x20000u);
     /* fuxi(73w): post-map alive booleans, verdict[1] bits 8..11. Cold
      * boots keep verdict[1] raw (the kernel mirror worker only spawns
      * on the success path); these split low-MMIO vs high-MMIO vs
