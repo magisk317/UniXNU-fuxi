@@ -871,7 +871,13 @@ static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned var
     }
     link->loc_reg_inflight = (uint8_t)variant;
     int rc = fuxi_gnss_send_qmi(link, 0x0021u, tlvs, off);
-    if (rc == 0) printf("[gnss] sent QMI_LOC_REG_EVENTS (mask=0x3 r=%u) to node=%u port=%u\n",
+    /* fuxi(145): lens fix - the print said mask=0x3 while knife-137
+       sends 0x183 (18/18 lying receipts in t127). Read the bytes back
+       off the buffer that was just sent: value + flavor width (4 legacy
+       / 8 modern). The print can no longer drift from the wire. */
+    if (rc == 0) printf("[gnss] sent QMI_LOC_REG_EVENTS (mask=0x%x/%uB r=%u) to node=%u port=%u\n",
+                        (unsigned)(tlvs[3] | (tlvs[4] << 8)),
+                        (unsigned)(tlvs[1] | (tlvs[2] << 8)),
                         variant, link->loc_node, link->loc_port);
     return rc;
 }
