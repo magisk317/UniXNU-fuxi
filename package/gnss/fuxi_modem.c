@@ -894,6 +894,22 @@ static int fuxi_gnss_send_set_engine_lock(fuxi_modem_link *link)
     return rc;
 }
 
+static int fuxi_gnss_send_set_nmea_types(fuxi_modem_link *link)
+{
+    /* fuxi(138): QMI_LOC_SET_NMEA_TYPES_REQ (0x003E): TLV 0x01 (4B LE)
+     * = 0x0000FFFF. Byte-identical to the venus heal probe
+     * (venus_gnss_probe.c :48 id, :380 call, :364 u32-in-TLV-0x01,
+     * :55 TYPES_ALL). Their START healed only AFTER this command - the
+     * second drug. REG mask (knife-137) has no 0x4 NMEA bit, so the
+     * 0x0026 indication stays unsubscribed: flood-safe by construction. */
+    uint8_t tlvs[7];
+    tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
+    tlvs[3] = 0xff; tlvs[4] = 0xff; tlvs[5] = 0; tlvs[6] = 0;
+    int rc = fuxi_gnss_send_qmi(link, 0x003Eu, tlvs, sizeof tlvs);
+    if (rc == 0) printf("[gnss] SETNMEA txn=%u (types=0x0000ffff)\n", (unsigned)link->loc_txn);
+    return rc;
+}
+
 static void fuxi_gnss_send_utc_time(fuxi_modem_link *link)
 {
     /* QMI_LOC_INJECT_UTC_TIME_REQ (0x0038):
@@ -1104,6 +1120,10 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK");
             (void)fuxi_gnss_send_set_engine_lock(link);
             (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
+            /* fuxi(138): the venus second drug - after the sandwich,
+             * before every probe and the first START (their chain:
+             * LOCK -> OP_MODE -> NMEA -> ... -> START). */
+            (void)fuxi_gnss_send_set_nmea_types(link);
             (void)fuxi_gnss_send_inform_revision(link);
             (void)fuxi_gnss_get_service_revision(link);
             (void)fuxi_gnss_get_supported_msgs(link);
