@@ -625,6 +625,32 @@ static int fuxi_tftp_send(void *context, uint32_t src_port, uint32_t dst_node, u
                           uint32_t length)
 {
     fuxi_modem_link *link = context;
+    /* fuxi(127): the transfer lens on the way out. Every TFTP frame this side builds
+       passes through this adapter, so one print sees oacks, blocks, acknowledgements
+       and errors alike. The dump is the frame head - the opcode and the block-or-code
+       field - plus sixteen payload bytes in hex, and the lens has a budget of forty
+       frames: it is there to freeze a transfer's shape, not to be a tap. The spent
+       notice keeps the budget from running out in silence. */
+    static uint32_t lens_frames;
+    if (lens_frames < 40u) {
+        lens_frames++;
+        const uint32_t opcode = length >= 2u ? (uint32_t)(body[1] ? body[1] : body[0]) : 0u;
+        const uint32_t field = length >= 4u ? (uint32_t)((uint32_t)body[2] << 8 | body[3]) : 0u;
+        char hex[64];
+        uint32_t n = 0u;
+        for (uint32_t i = 4u; i < length && n < 16u; ++i, ++n) {
+            const uint32_t off = n ? 3u * n - 1u : 0u;
+            snprintf(hex + off, sizeof hex - off, n ? " %02x" : "%02x", body[i]);
+        }
+        hex[n ? 3u * n - 1u : 0u] = 0;
+        printf("FUXI_TFTP: tx %s opcode %u field %u, %u bytes, %u -> %u:%u, head %s\n",
+               opcode == FUXI_TFTP_OACK ? "oack" : opcode == FUXI_TFTP_DATA ? "data" : opcode == FUXI_TFTP_ACK ? "ack"
+                                          : opcode == FUXI_TFTP_ERROR ? "error" : "frame",
+               opcode, field, length, src_port, dst_node, dst_port, hex);
+    } else if (lens_frames == 40u) {
+        lens_frames++;
+        printf("FUXI_TFTP: the transfer lens spent its 40-frame budget; later frames stay silent\n");
+    }
     return qrtr_send_data(&link->qrtr, src_port, dst_node, dst_port, body, length);
 }
 
@@ -639,6 +665,23 @@ static void fuxi_tftp_receive(fuxi_modem_link *link, uint32_t dst_port, uint32_t
     if (opcode == FUXI_TFTP_ERROR) {
         printf("FUXI_MODEM: the tftp: ERROR (opcode %u%s), %u bytes, on port %u\n", opcode,
                wide ? ", wide" : "", length, dst_port);
+        /* fuxi(127): the transfer lens reads the body this line never opened. The
+           error's code is bytes 2-3 in either opcode shape (the builders here write
+           it there and the reference's XNU port reads it there); the text follows at
+           byte 4, may run to the packet's end unterminated, and is folded to printable
+           ASCII, bounded at 64. The counters close the books for this moment. */
+        const uint8_t *b = (const uint8_t *)body;
+        const uint32_t code = length >= 4u ? (uint32_t)((uint32_t)b[2] << 8 | b[3]) : 0u;
+        char text[65];
+        uint32_t n = 0u;
+        for (uint32_t i = 4u; i < length && n < 64u; ++i) {
+            const uint8_t c = b[i];
+            if (!c) break;
+            text[n++] = (c >= 32u && c < 127u) ? (char)c : '.';
+        }
+        text[n] = 0;
+        printf("FUXI_MODEM: the tftp: ERROR body code=%u text=\"%s\"\n", code, text);
+        fuxi_tftp_counters_line(&link->tftp, "on ERROR");
     }
 }
 

@@ -159,7 +159,26 @@ struct fuxi_tftp_state {
     uint32_t missing;      /* the requests for a file that is not there */
     uint32_t blocks_sent;  /* the data blocks that went out */
     uint32_t sends_failed; /* the blocks the adapter refused to send: the window stops there */
+    /* fuxi(127): the lens counter: every request that found no transfer slot - the
+       reads refused as busy and the writes dropped for want of one. */
+    uint32_t busy;
 };
+
+/* fuxi(127): the transfer lens reads. The protocol's counters live in the state
+   above; the adapter's own (opens, closes, reads, bytes, refused, missing) come
+   through the export FuxiModemTftp.cpp has kept since its first round. One line,
+   printed at the moments the books close: an inbound ERROR, a completed transfer,
+   a busy refusal. The modem link has no periodic summary row to ride - the probe's
+   serviceLink loop polls without printing - so these moments are the cadence. */
+extern int printf(const char *fmt, ...);
+extern void fuxi_tftp_counters(uint32_t *out, unsigned count);
+static inline void fuxi_tftp_counters_line(const struct fuxi_tftp_state *state, const char *why)
+{
+    uint32_t a[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+    fuxi_tftp_counters(a, 6u);
+    printf("FUXI_TFTP: counters opens=%u reads=%u bytes=%u blocks=%u sends_failed=%u busy=%u refused=%u missing=%u (%s)\n",
+           a[0], a[2], a[3], state->blocks_sent, state->sends_failed, state->busy, state->refused, state->missing, why);
+}
 
 /* Reads one NUL-terminated string out of a packet: the string's bytes and its length. Returns 0 when the
    string is not terminated inside the packet. */
@@ -426,6 +445,10 @@ static inline int fuxi_tftp_answer_ack(struct fuxi_tftp_state *state, struct fux
 {
     if ((uint32_t)acked >= t->blocks) {
         /* The modem has the whole file: the transfer is over and the slot is free. */
+        /* fuxi(127): the lens reads the books before the slot forgets them. */
+        printf("FUXI_TFTP: transfer done: slot %u closed with %u of %u blocks acknowledged\n",
+               t->slot, (unsigned)acked, t->blocks);
+        fuxi_tftp_counters_line(state, "on complete");
         if (t->handle && ops->close) ops->close(context, t->handle);
         memset(t, 0, sizeof *t);
         return 1;
@@ -508,6 +531,9 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
                 }
                 if (last) {
                     /* The last block: the file is complete, and the transfer is over. */
+                    /* fuxi(127): the write landed in the run's memory; the lens says so. */
+                    printf("FUXI_TFTP: write done: slot %u took %u bytes under \"%s\"\n",
+                           t->slot, (unsigned)t->written, t->name);
                     memset(t, 0, sizeof *t);
                 }
                 return 1;
@@ -547,7 +573,12 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
         unsigned slot = 0;
         while (slot < FUXI_TFTP_TRANSFER_SLOTS && state->transfer[slot].used) slot++;
         if (slot == FUXI_TFTP_TRANSFER_SLOTS) {
+            /* fuxi(127): this refusal answers nothing at all - the lens line is the
+               only trace that a write found no slot. Behaviour unchanged: no frame. */
             state->refused++;
+            state->busy++;
+            printf("FUXI_TFTP: busy: all %u transfer slots are taken, dropping the write to \"%s\"\n",
+                   (unsigned)FUXI_TFTP_TRANSFER_SLOTS, r.path);
             return 0;
         }
         struct fuxi_tftp_transfer *w = &state->transfer[slot];
@@ -600,6 +631,10 @@ static inline int fuxi_tftp_serve(struct fuxi_tftp_state *state, uint32_t dst_po
     while (slot < FUXI_TFTP_TRANSFER_SLOTS && state->transfer[slot].used) slot++;
     if (slot == FUXI_TFTP_TRANSFER_SLOTS) {
         if (ops->close) ops->close(context, handle);
+        /* fuxi(127): the lens names the file that every slot could not answer. */
+        state->busy++;
+        printf("FUXI_TFTP: busy: all %u transfer slots are taken, refusing \"%s\" as busy\n",
+               (unsigned)FUXI_TFTP_TRANSFER_SLOTS, r.path);
         const uint32_t n = fuxi_tftp_build_error(out, sizeof out, FUXI_TFTP_EACCESS, "busy");
         if (!n) return 0;
         if (!ops->send || ops->send(context, dst_port, src_node, src_port, out, n)) return 0;
