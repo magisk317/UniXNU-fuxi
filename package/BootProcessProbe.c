@@ -1284,13 +1284,12 @@ fuxi_uart_cmd_poll(void)
 {
 	char chunk[24];
 	int n = 0;
-	/* fuxi(68) A: RX OFF this round. No S-sequencer register is
-	 * touched here: the poller itself is the last standing suspect
-	 * for the t26/t28/t29 kernel-side global freezes (its unarmed
-	 * S-side pokes race the TX lock holder's M-sequencer). */
-	if (1) {
-		return;
-	}
+	/* fuxi(68) A: RX was cut here on the t26/t28/t29 freeze
+	 * suspicion. fuxi(101): RE-ARMED. That suspicion lived on the
+	 * key0-stripped poisoned baseline the t30 reversal acquitted -
+	 * the poller was cut for a crime it likely never committed.
+	 * Owner ruling 2026-12-25: install all legs, mis-delete no more.
+	 * Remote recovery coverage now: FXRB uart leg + ctl handle. */
 
 
 	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
