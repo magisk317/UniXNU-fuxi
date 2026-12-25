@@ -288,6 +288,11 @@ typedef struct {
     uint8_t loc_lock_wait;    /* fuxi(147): window refusals on the armed fire; the round gives up at 8 */
     uint8_t loc_lock_set_sent;/* fuxi(147): this door's SET reached the wire (148 re-arm gate) */
     uint32_t loc_lock_tx_ms;  /* fuxi(147): ladder-owned fire clock (loc_last_tx_ms stays the REG/START clock) */
+    uint32_t loc_pa_sample_at_ms; /* fuxi(148): PA sampler period clock AND in-flight stamp */
+    uint16_t loc_pa_sample_n;     /* fuxi(148): samples SENT - the 67-curve x axis */
+    uint16_t loc_pa_sample_skip;  /* fuxi(148): window-aware skips (not part of the curve) */
+    uint16_t loc_pa_txn;          /* fuxi(148): in-flight sample txn (resp pairing) */
+    uint8_t loc_pa_inflight;      /* fuxi(148): one sample at a time - serialization is honesty */
     /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
        side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
        named a late answer instead of an unparsed indication. */
@@ -374,6 +379,10 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_lock_tx_ms = 0; /* fuxi(147): ladder clock + counters are per-connect too */
             link->loc_lock_wait = 0;
             link->loc_lock_set_sent = 0;
+            link->loc_pa_sample_at_ms = 0;  /* fuxi(148): per door, like the BA seat - n indexes one curve */
+            link->loc_pa_sample_n = 0;
+            link->loc_pa_sample_skip = 0;
+            link->loc_pa_inflight = 0;
             printf("[gnss] LOC available node=%u port=%u instance=%u\n", node, port, instance);
         }
     }
@@ -1102,6 +1111,33 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
         }
         return;
     }
+    /* fuxi(148): PA-slot sampler, state 2 only (post-START soak).
+       t128 verdict 6 buried the accidental sampler under the knife-115
+       backoff decay; sample ON PURPOSE instead: one zero-write GETLOCK
+       per 2 s, own clock, txn-paired to its answer (the generic resp
+       line carries this instant's PA verdict: 67=slot held, else
+       free-ish). 4 s without an answer clears the flag and says so -
+       an unknown instant beats a silent hole. Window-aware per L6: a
+       local refusal is printed and SKIPPED, never retried inside the
+       period, never counted in n. */
+    if (link->loc_state == 2 && link->loc_pa_inflight != 0u &&
+        (uint32_t)(now - link->loc_pa_sample_at_ms) >= 4000u) {
+        link->loc_pa_inflight = 0u;
+        printf("[gnss] fuxi(148) PA-SAMPLE n=%u UNANSWERED - slot state unknown\n",
+               (unsigned)link->loc_pa_sample_n);
+    }
+    if (link->loc_state == 2 && link->loc_pa_inflight == 0u &&
+        (uint32_t)(now - link->loc_pa_sample_at_ms) >= 2000u) {
+        link->loc_pa_sample_at_ms = now;
+        if (fuxi_gnss_send_get_engine_lock(link, "PA-SAMPLE") == 0) {
+            link->loc_pa_inflight = 1u;
+            link->loc_pa_txn = link->loc_txn;
+            link->loc_pa_sample_n++;
+        } else {
+            link->loc_pa_sample_skip++;
+            printf("[gnss] fuxi(148) PA-SAMPLE REFUSED (window) - skipped, not sampled\n");
+        }
+    }
     if (link->loc_state == 4) {
         link->loc_last_tx_ms = now;
         link->loc_rejects = 0u;
@@ -1301,6 +1337,24 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_lock_tx_ms = 0u;
             link->loc_lock_wait = 0u;
             printf("[gnss] fuxi(147) sniper: SET answered - GET2 armed for tick\n");
+        } else if (msg_id == 0x003Bu && link->loc_pa_inflight != 0u &&
+                   resp_txn == link->loc_pa_txn) {
+            /* fuxi(148): the sampler's own answer (txn-paired; the
+               0x003B/step-1 arm above keeps priority for burst GETs).
+               The resp line printed above already carries this
+               sample's slot verdict - that IS the curve datum. Fresh
+               trigger: if this door's SET never reached the wire and
+               no ladder step is pending, ARM it - the fire stays
+               147's tick's, never this callback's (L6). Once per
+               sample answer; dead once set_sent (read-only after the
+               first wire landing). */
+            link->loc_pa_inflight = 0u;
+            if (link->loc_lock_step == 0u && link->loc_lock_set_sent == 0u) {
+                link->loc_lock_step = 2u;
+                link->loc_lock_tx_ms = 0u;
+                link->loc_lock_wait = 0u;
+                printf("[gnss] fuxi(148) sample answered -> SET armed (tick owns fire)\n");
+            }
         }
         return;
     }
