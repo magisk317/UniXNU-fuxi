@@ -279,6 +279,11 @@ typedef struct {
     uint8_t loc_reg_inflight; /* knife-117: variant of the outstanding REG request */
     uint16_t loc_resp_txn;    /* knife-120: last response txn (first-wins ledger) */
     uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
+    uint32_t time_node;       /* knife-123: the TIME door, announced but not for GNSS */
+    uint32_t time_port;       /* knife-123: its node/port, for the supported-msgs question only */
+    uint8_t time_found;       /* knife-123: the TIME announce has been seen */
+    uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
+    uint16_t sup_txn_time;    /* knife-123: the txn of the TIME door's 0x001E request */
     uint32_t gnss_hex_seen;   /* knife-117: wire-evidence hexdump budget spent */
     uint32_t loc_last_log_ms;
     uint32_t loc_pos_count;
@@ -339,7 +344,11 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
 {
     fuxi_modem_link *link = (fuxi_modem_link *)context;
     if (service == FUXI_GNSS_TIME_SERVICE) {
-        /* Not a GNSS door. t121's err=1 storm is what knocking here looks like. */
+        /* Not a GNSS door. t121's err=1 storm is what knocking here looks like.
+         * knife-123: its address is kept for one question only - 0x001E. */
+        link->time_node = node;
+        link->time_port = port;
+        link->time_found = 1;
         printf("[gnss] TIME service 0x16 announced node=%u port=%u instance=%u (not LOC)\n", node, port, instance);
     }
     if (service == FUXI_GNSS_LOC_SERVICE) {
@@ -726,6 +735,41 @@ static int fuxi_gnss_get_service_revision(fuxi_modem_link *link)
     return rc;
 }
 
+static int fuxi_gnss_get_supported_msgs(fuxi_modem_link *link)
+{
+    /* QMI_LOC_GET_SUPPORTED_MSGS_REQ (0x001E), no request TLVs: the modem lists
+     * its own capability bitmap (TLV 0x10: u16 count + that many bytes, bit i of
+     * byte i/8 is message i). */
+    int rc = fuxi_gnss_send_qmi(link, 0x001Eu, (const uint8_t *)"", 0);
+    if (rc == 0) printf("[gnss] sent QMI GET_SUPPORTED_MSGS probe (LOC door)\n");
+    return rc;
+}
+
+static int fuxi_gnss_time_supported_msgs(fuxi_modem_link *link)
+{
+    /* The same question to the TIME door, to close the t122 false-ACK anatomy
+     * against TIME's own table. Deliberately its own builder: whatever comes
+     * back is evidence about TIME, never a GNSS state event. */
+    if (!link->time_found) return -1;
+    uint8_t buf[8] = {0x00, 0, 0, 0x1E, 0x00, 0x00, 0x00, 0};
+    uint16_t txn = ++link->loc_txn;
+    if (txn == 0) txn = ++link->loc_txn;
+    buf[1] = (uint8_t)(txn & 0xffu);
+    buf[2] = (uint8_t)(txn >> 8);
+    int rc = qrtr_send_data(&link->qrtr, FUXI_GNSS_LOC_PORT, link->time_node, link->time_port, buf, 7u);
+    if (rc == 0) printf("[gnss] sent QMI GET_SUPPORTED_MSGS probe (TIME door)\n");
+    return rc;
+}
+
+static const char *loc_status_name(uint32_t s)
+{
+    /* qmiLocSessionStatus v01; t123's streaming status=7 is ENGINE_LOCKED, the
+     * same story the START GENERAL_FAILURE tells about the engine. */
+    static const char *const n[] = {"SUCCESS", "IN_PROGRESS", "GENERAL_FAILURE", "TIMEOUT",
+                                    "USER_ENDED", "BAD_PARAMETER", "PHONE_OFFLINE", "ENGINE_LOCKED"};
+    return s < 8u ? n[s] : "UNKNOWN";
+}
+
 static int fuxi_gnss_send_reg_events_variant(fuxi_modem_link *link, unsigned variant)
 {
     /* QMI_LOC_REG_EVENTS_REQ (0x0021) probe rotation (knife-117). The LOC service
@@ -955,6 +999,15 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
         if (dup) return;
         link->loc_resp_seen = 1;
         link->loc_resp_txn = resp_txn;
+        if (msg_id == 0x001Eu || msg_id == 0x0020u || msg_id == 0x0032u) {
+            /* knife-123: the answer bodies are the evidence; 0x001E is named by
+             * its txn, since both doors answer on the same socket. */
+            printf("[gnss] body msg=0x%04x txn=%u%s:%s", msg_id, resp_txn,
+                   resp_txn == link->sup_txn_loc ? " door=LOC" : (resp_txn == link->sup_txn_time ? " door=TIME" : ""),
+                   length > 7u ? " " : "\n");
+            for (uint32_t i = 7u; i < length && i < 7u + 40u; ++i) printf(" %02x", body[i]);
+            if (length > 7u) printf("\n");
+        }
         if (msg_id == 0x0021u && result == 0u) {
             printf("[gnss] QMI_LOC REG accepted via r=%u\n", (unsigned)link->loc_reg_inflight);
             link->loc_reg_rejects = 0u;
@@ -962,6 +1015,10 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_last_tx_ms = fuxi_modem_now_ms();
             (void)fuxi_gnss_send_inform_revision(link);
             (void)fuxi_gnss_get_service_revision(link);
+            (void)fuxi_gnss_get_supported_msgs(link);
+            link->sup_txn_loc = link->loc_txn;
+            (void)fuxi_gnss_time_supported_msgs(link);
+            link->sup_txn_time = link->loc_txn;
             (void)fuxi_gnss_send_set_op_mode(link);
             fuxi_gnss_send_utc_time(link);
             if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
@@ -1083,11 +1140,13 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_last_log_ms = now;
             uint32_t h10 = loc_f32_to_u32_x10(hacc_bits);
             /* NEVER print raw lat/lon coordinates! */
-            printf("[gnss] POS #%u status=%u valid=%u tech=0x%x hacc=%u.%um sv_used=%u sv_trk=%u/%u max_snr=%u.%u\n",
-                   link->loc_pos_count, status, valid, tech, h10 / 10u, h10 % 10u, sv_used,
+            printf("[gnss] POS #%u status=%u(%s) valid=%u tech=0x%x hacc=%u.%um sv_used=%u sv_trk=%u/%u max_snr=%u.%u\n",
+                   link->loc_pos_count, status, loc_status_name(status), valid, tech, h10 / 10u, h10 % 10u, sv_used,
                    link->gnss_fix.sv_tracked, link->gnss_fix.sv_reported,
                    link->gnss_fix.max_snr_x10 / 10u, link->gnss_fix.max_snr_x10 % 10u);
         }
+    } else {
+        printf("[gnss] LOC indication 0x%04x len=%u (not parsed)\n", msg_id, length);
     }
 }
 
