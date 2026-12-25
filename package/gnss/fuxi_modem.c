@@ -70,8 +70,13 @@
 #define FUXI_IPA_HOST_INSTANCE 1u
 #define FUXI_IPA_HOST_PORT     0x4005u
 
-/* QMI LOC (service 0x10) client port for GNSS position & SV reports. */
-#define FUXI_GNSS_LOC_SERVICE  0x10u
+/* QMI LOC service. libqmi's service space: PDS (legacy position) = 16, LOCATION = 22
+   (0x16) - and the message IDs we speak (0x0021/0x0022/0x0023/0x0038/0x004A) are the
+   LOC service's. knife-116: bind 0x16; 0x10 was PDS and answers our LOC message IDs
+   with the global-table generic errors (3=INTERNAL, 46=GENERAL), which is the whole
+   t115-t120 rejection signature. */
+#define FUXI_GNSS_LOC_SERVICE  0x16u
+#define FUXI_GNSS_PDS_SERVICE  0x10u
 #define FUXI_GNSS_LOC_PORT     0x4008u
 
 typedef struct {
@@ -323,6 +328,9 @@ static int fuxi_qrtr_send(void *context, uint32_t src_port, uint32_t dst_node, u
 static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t instance, uint32_t node, uint32_t port)
 {
     fuxi_modem_link *link = (fuxi_modem_link *)context;
+    if (service == FUXI_GNSS_PDS_SERVICE) {
+        printf("[gnss] legacy PDS service 0x10 announced node=%u port=%u instance=%u\n", node, port, instance);
+    }
     if (service == FUXI_GNSS_LOC_SERVICE) {
         if (!link->loc_found || link->loc_node != node || link->loc_port != port) {
             link->loc_found = 1;
