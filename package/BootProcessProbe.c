@@ -1076,7 +1076,7 @@ static unsigned
 sbu_receive_ready(void)
 {
 	if (g_sbu_state != 1) {
-		return 0;
+		return 0;	/* knife-105: callers drive sbu_lazy_init_locked() now */
 	}
 	if (g_rx_cached_cnt > 0) {
 		return 1;
@@ -1231,6 +1231,31 @@ sbu_tx_unlock(void)
 	__atomic_store_n(&g_sbu_tx_lock, 0u, __ATOMIC_RELEASE);
 }
 
+/* fuxi(105): shared lazy SE bring-up; callers must hold g_sbu_tx_lock. 0 -> 1
+ * (live) or 0 -> 2 (arg absent / map fail), idempotent once decided. */
+static void
+sbu_lazy_init_locked(void)
+{
+	if (g_sbu_state != 0) {
+		return;
+	}
+	unsigned en = 0;
+
+	if (!(PE_parse_boot_argn("fuxi-sbu", &en, sizeof(en)) && en == 1)) {
+		g_sbu_state = 2;
+		return;
+	}
+	vm_offset_t va = ml_io_map((vm_offset_t)SBU_SE_BASE, SBU_MAP_SIZE);
+
+	if (va == 0) {
+		g_sbu_state = 2;
+		return;
+	}
+	g_sbu = (volatile uint32_t *)(uintptr_t)va;
+	sbu_init();
+	g_sbu_state = 1;
+}
+
 void
 fuxi_sbu_log(const char *line)
 {
@@ -1239,25 +1264,10 @@ fuxi_sbu_log(const char *line)
 	 * lock is acceptable here: worst-case hold is one line (~1.5 ms at
 	 * 115200) and this is a diagnostic engine. */
 	sbu_tx_lock();
-	if (g_sbu_state == 0) {
-		unsigned en = 0;
-
-		if (!(PE_parse_boot_argn("fuxi-sbu", &en, sizeof(en)) && en == 1)) {
-			g_sbu_state = 2;
-			sbu_tx_unlock();
-			return;
-		}
-		vm_offset_t va = ml_io_map((vm_offset_t)SBU_SE_BASE, SBU_MAP_SIZE);
-
-		if (va == 0) {
-			g_sbu_state = 2;
-			sbu_tx_unlock();
-			return;
-		}
-		g_sbu = (volatile uint32_t *)(uintptr_t)va;
-		sbu_init();
-		g_sbu_state = 1;
-	}
+	/* fuxi(105): lazy init extracted into sbu_lazy_init_locked() so the RX
+	 * poller can arm the SE without waiting for a first TX line (quiet
+	 * desktops never produced one and FXRB starved on state 0, t108). */
+	sbu_lazy_init_locked();
 	if (g_sbu_state == 1) {
 		for (; *line != '\0'; line++) {
 			sbu_putc((uint8_t)*line);
@@ -1292,6 +1302,13 @@ fuxi_uart_cmd_poll(void)
 	 * Remote recovery coverage now: FXRB uart leg + ctl handle. */
 
 
+	/* knife-105: arm the SE from the RX side too (double-checked under the
+	 * shared TX lock; sbu_receive_ready itself stays lock-free). */
+	if (g_sbu_state == 0) {
+		sbu_tx_lock();
+		sbu_lazy_init_locked();
+		sbu_tx_unlock();
+	}
 	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
 		chunk[n++] = (char)sbu_receive_data();
 	}
