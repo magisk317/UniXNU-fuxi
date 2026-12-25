@@ -186,14 +186,6 @@ def adapt_fuxi_legacy_display(source):
     CTL_FLUSH / CTL_START self-test) without modifying the upstream GopFramebuffer submodule.
     """
     replacements = [
-        # knife-103 (owner ruling): freeze settled offline-legacy defaults; boot args still override.
-        ('unsigned enabled=0;PE_parse_boot_argn("offline-legacy-pm"', 'unsigned enabled=1;PE_parse_boot_argn("offline-legacy-pm"'),
-        ('unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase"', 'unsigned phase=4;PE_parse_boot_argn("offline-legacy-phase"'),
-        ('unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register"', 'unsigned enabled=1;PE_parse_boot_argn("offline-legacy-register"'),
-        ('unsigned enabled=0;PE_parse_boot_argn("offline-legacy-transfer"', 'unsigned enabled=1;PE_parse_boot_argn("offline-legacy-transfer"'),
-        ('unsigned enabled=0;PE_parse_boot_argn("offline-legacy-validate"', 'unsigned enabled=1;PE_parse_boot_argn("offline-legacy-validate"'),
-        ('unsigned enabled=0;\n        PE_parse_boot_argn("offline-legacy-gop"', 'unsigned enabled=1;\n        PE_parse_boot_argn("offline-legacy-gop"'),
-        ('unsigned retire=0,cpuPresent=0;', 'unsigned retire=0,cpuPresent=1;'),
         (
             'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}',
             'extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}\n'
