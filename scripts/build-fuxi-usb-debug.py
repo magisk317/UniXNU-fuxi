@@ -1209,6 +1209,13 @@ static int fuxi_usb_power_on(void)
     dbg_text = dbg_text.replace(
         f94_widen,
         'fuxi_sleep92(300000); /* fuxi(94): visible-to-host restart halt */', 1)
+    # fuxi(95): six-word DEPCMD/PHYCFG probe appended to fail()
+    f95_c = '        {\n            static const char *f95_lab[6] = {\n                "epcmd0=", "epcmd1=", "epcmd2=", "par00=",\n                "u2cfg0=", "u3pr0="\n            };\n            static const unsigned f95off[6] = {\n                0xc80cu, 0xc81cu, 0xc82cu, 0xc808u, 0xc200u, 0xc208u\n            };\n            if (native.usb_va) {\n                volatile uint32_t *f95r;\n                f95r = (volatile uint32_t *)(uintptr_t)native.usb_va;\n                fuxi_sbu_log("Q95 ");\n                for (j78 = 0; j78 < 6; j78++) {\n                    const char *c95;\n                    for (c95 = f95_lab[j78]; *c95 != \'\\0\'; c95++) {\n                        fl78[0] = *c95; fl78[1] = \'\\0\';\n                        fuxi_sbu_log(fl78);\n                    }\n                    for (sh78 = 32u; sh78 > 0u; sh78 -= 4u) {\n                        fl78[0] = "0123456789abcdef"[(f95r[f95off[j78] >> 2]\n                                                      >> (sh78 - 4u)) & 0xFu];\n                        fl78[1] = \'\\0\'; fuxi_sbu_log(fl78);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n        }\n'
+    f95_anchor = '        fuxi_sbu_log("\\n");\n    }\n}\n'
+    if dbg_text.count(f95_anchor) != 1:
+        raise SystemExit('fuxi(95): fail() tail anchor count '
+                         + str(dbg_text.count(f95_anchor)))
+    dbg_text = dbg_text.replace(f95_anchor, f95_c + f95_anchor, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
