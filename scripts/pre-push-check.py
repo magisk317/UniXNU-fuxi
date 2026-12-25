@@ -70,10 +70,20 @@ def check_configs():
     if board.get('userdata', {}).get('first_lba', 0) < 87630592:
         raise CheckFailure('board.toml [userdata].first_lba overlaps Android userdata (< 87630592)')
 
-    fixup_re = re.compile(r'^[A-Za-z0-9._-]+,[0-9a-fA-F]+,[0-9a-fA-F]{8},[0-9a-fA-F]{8}$')
-    for fx in board['payload'].get('text_fixups', []):
-        if not fixup_re.fullmatch(fx):
+    fixup_re = re.compile(
+        r'^([A-Za-z0-9_.\-]{1,63}),([0-9a-fA-F]{1,16}),((?:[0-9a-fA-F]{2}){1,16}),((?:[0-9a-fA-F]{2}){1,16})$'
+    )
+    text_fixups = board['payload'].get('text_fixups', [])
+    if len(text_fixups) > 32:
+        raise CheckFailure(f'Too many text_fixups in board.toml: {len(text_fixups)} (CS_TEXT_FIXUP_MAX=32)')
+    for fx in text_fixups:
+        m = fixup_re.fullmatch(fx)
+        if not m or len(fx) >= 160 or len(m.group(3)) != len(m.group(4)):
             raise CheckFailure(f'Malformed text_fixup in board.toml: {fx!r}')
+        off = int(m.group(2), 16)
+        nbytes = len(m.group(3)) // 2
+        if (off & 0xfff) + nbytes > 0x1000:
+            raise CheckFailure(f'text_fixup crosses 4 KiB page boundary: {fx!r}')
 
     for item in board['kernel'].get('archives', []):
         if item.startswith('device:'):
@@ -500,8 +510,8 @@ def check_host_tests():
             print(f'  {msg}')
 
 
-def check_symbol_hygiene():
-    step('6. Cross-archive symbol & source reference hygiene')
+def check_symbol_hygiene(unixnu):
+    step('6. Cross-archive symbol, submodule patch & source reference hygiene')
     # Verify Sm8550Gcc.c vs build-fuxi-legacy-display-27.py do not both define strong sm8550_gcc_update32.
     legacy = (DEVICE / 'scripts/build-fuxi-legacy-display-27.py').read_text()
     qbt = (DEVICE / 'scripts/build-qca-bluetooth.py').read_text()
@@ -538,6 +548,15 @@ def check_symbol_hygiene():
                    'kVirtualIfCreate = 94', 'kVirtualIfState = 503'):
         if needle not in wifi_net_src:
             raise CheckFailure(f'package/WifiNet.cpp missing AWDL invariant: {needle}')
+    disp_idx = wifi_net_src.find('void fuxi_wifi_display_power(bool on)')
+    if disp_idx != -1 and 'sheng_wifi_awdl_radio_power' in wifi_net_src[disp_idx:]:
+        raise CheckFailure('package/WifiNet.cpp: fuxi_wifi_display_power must not tear down awdl0 on display sleep')
+    awdl_dp_patch = DEVICE / 'patches/drivers/ath12k-awdl-dp4-coex.patch'
+    if not awdl_dp_patch.is_file():
+        raise CheckFailure(f'Missing Ath12kWifi AWDL dp_mode=4 coex patch: {awdl_dp_patch}')
+    res = subprocess.run(['git', 'apply', '--stat', str(awdl_dp_patch)], cwd=DEVICE, text=True, capture_output=True)
+    if res.returncode != 0:
+        raise CheckFailure(f'Driver patch failed git apply --stat: {awdl_dp_patch}\n{res.stdout}{res.stderr}')
     if 'qbt_set_wifi_coex(' not in bt_src or 'sheng_bt_set_awdl_coex(' not in bt_src:
         raise CheckFailure('package/BluetoothProbe.cpp missing WCN7850 AWDL/BT coexistence hook')
     spec_re = re.compile(r'%(?!%)[#0\- +]*\d*(?:\.\d+)?(?:ll|l|h|hh|z)?[duxXcsfp]')
@@ -554,7 +573,41 @@ def check_symbol_hygiene():
                         too_many.append(f'{src_path.relative_to(DEVICE)}:{lineno}: printf/IOLog has {n} format specifiers (> 32 XNU os_log limit)')
     if too_many:
         raise CheckFailure('\n'.join(too_many))
-    print('  OK: no duplicate GCC/SMMU locks, all package/ sources exist, and kernel printf/IOLog arg counts <= 32')
+    # Verify fuxi patches & anchors against synced UniXNU submodules (DarwinBoot, Adreno740, GopFramebuffer).
+    db_repo = unixnu / 'drivers/DarwinBoot'
+    db_patch = DEVICE / 'patches/darwinboot/01-entry-poc-clean.patch'
+    if (db_repo / 'DarwinBootPkg/Driver/Entry.S').is_file() and db_patch.is_file():
+        res = subprocess.run(['git', '-C', str(db_repo), 'apply', '--check', str(db_patch)], text=True, capture_output=True)
+        if res.returncode != 0:
+            raise CheckFailure(f'DarwinBoot patch failed apply --check against {db_repo}:\n{res.stdout}{res.stderr}')
+    a740_repo = unixnu / 'drivers/Adreno740'
+    a740_patch = DEVICE / 'patches/adreno740/cpu-table-replay.patch'
+    if (a740_repo / 'NativeAdrenoSubmit.cpp').is_file() and a740_patch.is_file():
+        res = subprocess.run(['patch', '-d', str(a740_repo), '-p1', '-f', '-F', '0', '--dry-run', '-i', str(a740_patch)],
+                             text=True, capture_output=True)
+        if res.returncode != 0:
+            raise CheckFailure(f'Adreno740 patch failed dry-run against {a740_repo}:\n{res.stdout}{res.stderr}')
+    gop_cpp = unixnu / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+    disp_script = DEVICE / 'scripts/build-fuxi-legacy-display-27.py'
+    if gop_cpp.is_file() and disp_script.is_file():
+        tree = ast.parse(disp_script.read_text())
+        def _req(v, why):
+            if not v:
+                raise CheckFailure(f'build-fuxi-legacy-display-27.py anchor mismatch: {why}')
+        ns = {'require': _req}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == 'adapt_fuxi_legacy_display':
+                exec(compile(ast.Module(body=[node], type_ignores=[]), str(disp_script), 'exec'), ns)
+                break
+        if 'adapt_fuxi_legacy_display' not in ns:
+            raise CheckFailure('adapt_fuxi_legacy_display() missing from build-fuxi-legacy-display-27.py')
+        adapted = ns['adapt_fuxi_legacy_display'](gop_cpp.read_text())
+        for lineno, line in enumerate(adapted.splitlines(), 1):
+            code = line.split('//', 1)[0]
+            if re.search(r'\b(kVig|kCtlFlush|kBootIova|kBootStride)\b', code):
+                raise CheckFailure(f'Adapted NativeLegacyDisplay.cpp still references removed constant at line {lineno}: {line.strip()}')
+
+    print('  OK: no duplicate GCC/SMMU locks, submodule patches/anchors verified, all package/ sources exist, and kernel printf/IOLog arg counts <= 32')
 
 
 def check_porting_record(unixnu, base):
@@ -579,7 +632,7 @@ def main():
         check_python_scripts()
         check_dts(unixnu)
         check_host_tests()
-        check_symbol_hygiene()
+        check_symbol_hygiene(unixnu)
         if not args.skip_porting_record:
             check_porting_record(unixnu, args.base)
     except CheckFailure as exc:
