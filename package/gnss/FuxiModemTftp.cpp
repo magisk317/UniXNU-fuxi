@@ -130,8 +130,10 @@ static void mountSecondary(void)
     if (tried) return;
     tried = 1;
     if (!native_ufs_part_find || !native_ufs_part_read) return;
-    static const char *const names[] = {"modem_fs2_a", "modem_fs2_b", "modem_fs2",
-                                        "modem_fs1_a", "modem_fs1_b", "modem_fs1"};
+    /* fuxi(130): this fuxi's GPT has no modem_fs* - what exists is the other
+     * modem slot (stock mounts the active one; ours may be the stale one) and
+     * the two EFS NV images, which the FAT probe answers cheaply either way. */
+    static const char *const names[] = {"modem_a", "modem_b", "modemst1", "modemst2"};
     for (unsigned i = 0; i < 6; ++i) {
         struct TftpPartition *p2 = static_cast<struct TftpPartition *>(IOMallocType(struct TftpPartition));
         if (!p2) return;
