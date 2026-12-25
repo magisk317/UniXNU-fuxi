@@ -736,11 +736,20 @@ static int fuxi_qmp_bringup(void)
     va = ml_io_map((vm_offset_t)0x088e8000u, 0x3000u);
     if (!va) { fuxi_sbu_log("Q82MF "); return 0; }
     q = (volatile uint32_t *)(uintptr_t)va;
+    fuxi_sbu_hex("Q87J0 ", *fuxi_gcc(0x50000u));
+    fuxi_sbu_hex("Q87K0 ", *fuxi_gcc(0x50004u));
     fuxi_sbu_log("Q82A ");
     fuxi_bcr_toggle(0x50000, 10);
     fuxi_sbu_log("Q82B ");
     fuxi_bcr_toggle(0x50004, 10);
     fuxi_sbu_log("Q82C ");
+    fuxi_sbu_hex("Q87J1 ", *fuxi_gcc(0x50000u));
+    fuxi_sbu_hex("Q87K1 ", *fuxi_gcc(0x50004u));
+    fuxi_gcc_update(0x50000u, 0, 1u);
+    fuxi_gcc_update(0x50004u, 0, 1u);
+    fuxi_sbu_hex("Q87J2 ", *fuxi_gcc(0x50000u));
+    fuxi_sbu_hex("Q87K2 ", *fuxi_gcc(0x50004u));
+    fuxi_sbu_hex("Q87C ", *fuxi_gcc(0x52020u));
     { volatile uint32_t *g84 = fuxi_gcc(FUXI_GDSCR_PHY);
       volatile uint32_t *c84 = fuxi_gcc(FUXI_GDSCR_PHY + 4u);
       unsigned w84; int up84;
