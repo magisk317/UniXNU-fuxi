@@ -10,6 +10,7 @@
 // under /private/var/tmp so a KeepAlive restart never re-dumps; total dumps are capped.
 #import <Foundation/Foundation.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +196,12 @@ static void scanDir(NSString *dir)
 
 int main(void)
 {
+    // fuxi(113): launchd does NOT wire a job's stdout to the console (the same
+    // trap fuxi-logdump documented in its round-18 note); open it explicitly.
+    const int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (console >= 0) { dup2(console, 1); dup2(console, 2); if (console > 2) close(console); }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     loadWatch();
     gSeen = [NSMutableSet setWithCapacity:64];
     NSString *seen = [NSString stringWithContentsOfFile:@kSeenFile encoding:NSUTF8StringEncoding error:nil];
@@ -204,8 +211,25 @@ int main(void)
     printf("[cp] armed, watching");
     for (unsigned i = 0; i < gWatchCount; i++) printf(" %.40s", gWatch[i]);
     printf(" seen=%lu\n", (unsigned long)gSeen.count);
+    for (const char *const *D = kDirs; *D; D++) {
+        DIR *d = opendir(*D);
+        unsigned ips = 0, watch = 0;
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                NSString *n = [NSString stringWithUTF8String:de->d_name];
+                if ([n hasSuffix:@".ips"]) {
+                    ips++;
+                    if (watched(n)) watch++;
+                }
+            }
+            closedir(d);
+        }
+        printf("[cp] dir %s %s ips=%u watched=%u\n", *D, d ? "ok" : "MISSING", ips, watch);
+    }
     fflush(stdout);
 
+    unsigned loops = 0;
     for (;;) {
         @autoreleasepool {
             for (const char *const *D = kDirs; *D; D++) {
@@ -213,6 +237,11 @@ int main(void)
                 scanDir(root);
                 scanDir([root stringByAppendingPathComponent:@"Analytics"]);
             }
+        }
+        if ((++loops % 12) == 0) {
+            printf("[cp] hb loops=%u seen=%lu dumps=%u\n", loops,
+                   (unsigned long)gSeen.count, gDumps);
+            fflush(stdout);
         }
         sleep(15);
     }
