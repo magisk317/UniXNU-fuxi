@@ -1504,6 +1504,8 @@ errno_t if_ioctl(ifnet_t ifp, unsigned long cmd, void *data) {
     }
     // (uc: through the interface's user client, which hands the caller this result; ioctl: the caller sees -1 and errno)
     if (shown < 300 || first || joinState) { ++shown; log(6, "wifi-net: request %u: %s type %d %s len %u val %d -> %d (len %u val %d)", shown, ifp == kKernelRequest ? "uc" : "ioctl", type, cmd == SIOCSA80211 ? "set" : "get", len, val, e, rq->req_len, rq->req_val); }
+    // fuxi(126): the budget used to run out in silence; a wrap prints (once).
+    else if (shown == 300) { ++shown; log(6, "wifi-net: the 300-request trace budget is spent; later request rows stay silent"); }
     return e;
   }
   case SIOCGIFMEDIA: {

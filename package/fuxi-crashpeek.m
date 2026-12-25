@@ -33,6 +33,7 @@ static const char *const kDirs[] = {
 static char gWatch[MAX_WATCH][48];
 static unsigned gWatchCount;
 static NSMutableSet *gSeen;
+static NSMutableSet *gSigSeen;   // fuxi(126): exception signatures already dumped in full
 static unsigned gDumps;
 
 static void loadWatch(void)
@@ -130,21 +131,39 @@ static void dumpReport(NSString *path, NSString *name)
 {
     NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!text) { printf("[cp] %s: read failed\n", name.UTF8String); return; }
-    dumpRaw(path, name);
     NSRange nl = [text rangeOfString:@"\n"];
     NSString *head = nl.location == NSNotFound ? text : [text substringToIndex:nl.location];
     NSString *body = nl.location == NSNotFound ? @"" : [text substringFromIndex:nl.location + 1];
     NSDictionary *meta = [jparse(head) isKindOfClass:NSDictionary.class] ? jparse(head) : nil;
     NSDictionary *rep = [jparse(body) isKindOfClass:NSDictionary.class] ? jparse(body) : nil;
-    if (!rep) { printf("[cp] %s: no payload json\n", name.UTF8String); return; }
+    if (!rep) {
+        // fuxi(126): an unparseable payload is itself the surprise; it ships raw as before.
+        dumpRaw(path, name);
+        printf("[cp] %s: no payload json\n", name.UTF8String); return;
+    }
 
-    printf("[cp] == %.160s ==\n", name.UTF8String);
+    // fuxi(126): one full dump per exception signature. A crash storm repeats the same
+    // exception/signal/codes triple every respawn (t123: nine identical locationd
+    // reports, six shipped raw at 16 KiB each). A repeat prints its name and its exc
+    // row and holds back the frames, the used images and the raw payload; a changed
+    // triple is a new signature and dumps in full. The seen-set is in-memory: after a
+    // crashpeek restart one repeat gets a fresh full dump, which is the safe direction.
+    NSDictionary *exc = [rep[@"exception"] isKindOfClass:NSDictionary.class] ? rep[@"exception"] : nil;
+    NSString *const sig = [NSString stringWithFormat:@"%s|%s|%s", SU(exc[@"type"]), SU(exc[@"signal"]), SU(exc[@"codes"])];
+    const BOOL sigRepeat = [gSigSeen containsObject:sig];
+    printf("[cp] == %.160s ==%s\n", name.UTF8String, sigRepeat ? " (repeat)" : "");
     if (meta)
         printf("[cp] meta bug=%s ts=%s app=%.80s\n", SU(meta[@"bug_type"]), SU(meta[@"timestamp"]),
                SU(meta[@"app_name"] ?: meta[@"procName"]));
-    NSDictionary *exc = [rep[@"exception"] isKindOfClass:NSDictionary.class] ? rep[@"exception"] : nil;
     printf("[cp] exc type=%.40s sig=%.20s codes=%.80s\n", SU(exc[@"type"]), SU(exc[@"signal"]),
            SU(exc[@"codes"]));
+    if (sigRepeat) {
+        printf("[cp] repeat of a signature dumped in full already, digest held back\n");
+        fflush(stdout);
+        return;
+    }
+    [gSigSeen addObject:sig];
+    dumpRaw(path, name);
     NSDictionary *term = [rep[@"termination"] isKindOfClass:NSDictionary.class] ? rep[@"termination"] : nil;
     if (term)
         printf("[cp] term ns=%.40s code=%.20s flags=%.20s reason=%.80s\n", SU(term[@"namespace"]),
@@ -230,6 +249,7 @@ int main(void)
 
     loadWatch();
     gSeen = [NSMutableSet setWithCapacity:64];
+    gSigSeen = [NSMutableSet setWithCapacity:32];
     NSString *seen = [NSString stringWithContentsOfFile:@kSeenFile encoding:NSUTF8StringEncoding error:nil];
     for (NSString *line in [seen componentsSeparatedByString:@"\n"])
         if (line.length) [gSeen addObject:line];

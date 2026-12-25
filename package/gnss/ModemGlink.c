@@ -332,8 +332,24 @@ static int receive_one(ModemGlink *g)
        where this is read. */
     if (g->traced < 256u) {
         g->traced++;
-        printf("ModemGlink: the remote sends command %u (%s) with %u and %u\n", cmd, glink_command_name(cmd), param1,
-               param2);
+        /* fuxi(126): one line for a command shape (command, param1, param2) never
+         * seen, then its 2nd, 4th, 8th ... sighting. A new shape is a state change
+         * and speaks at once; a full table prints rather than hiding. */
+        struct { uint32_t key, count; } static seen[16];
+        const uint32_t shape = cmd * 2654435761u ^ (uint32_t)param1 * 40503u ^ param2;
+        uint32_t count = 1;
+        unsigned si;
+        for (si = 0; si < 16u; si++) {
+            if (seen[si].key == shape && seen[si].count) { count = ++seen[si].count; break; }
+            if (!seen[si].count) { seen[si].key = shape; seen[si].count = 1; break; }
+        }
+        if (si == 16u || (count & (count - 1u)) == 0u)
+            printf("ModemGlink: the remote sends command %u (%s) with %u and %u (%u of this shape)\n", cmd,
+                   glink_command_name(cmd), param1, param2, count);
+    } else if (g->traced == 256u) {
+        /* fuxi(126): the budget used to run out in silence mid-capture; say it once. */
+        g->traced++;
+        printf("ModemGlink: the 256-command trace budget is spent; later commands stay silent\n");
     }
     switch (cmd) {
     case MODEM_GLINK_VERSION:

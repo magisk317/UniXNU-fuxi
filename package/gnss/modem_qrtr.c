@@ -261,7 +261,20 @@ static void qrtr_send_why(struct qrtr_state *q, const char *why, uint32_t node, 
 static void qrtr_confirm_note(const char *stage, uint32_t node, uint32_t port, uint32_t pending, uint32_t src_port, uint32_t matched)
 {
 #ifdef KERNEL
-  printf("COACHZ qrtr_confirm: %s node %u port %u pending %u src %u matched %u\n", stage, node, port, pending, src_port, matched);
+  /* fuxi(126): one line per stage and destination, then its 2nd, 4th, 8th ...
+     sighting. A resume_rx that matched nothing names a destination the flow table
+     does not know: that is a surprise and always prints. Full table prints. */
+  struct { uint32_t key, count; } static seen[16];
+  const uint32_t key = ((uint32_t)(unsigned char)stage[0] << 24) ^ (node << 8) ^ port;
+  uint32_t count = 1;
+  unsigned si;
+  for (si = 0; si < 16u; si++) {
+    if (seen[si].key == key && seen[si].count) { count = ++seen[si].count; break; }
+    if (!seen[si].count) { seen[si].key = key; seen[si].count = 1; break; }
+  }
+  if (si == 16u || (count & (count - 1u)) == 0u || (stage[0] == 'r' && !matched))
+    printf("COACHZ qrtr_confirm: %s node %u port %u pending %u src %u matched %u (%u of this shape)\n", stage, node, port,
+           pending, src_port, matched, count);
 #else
   (void)stage; (void)node; (void)port; (void)pending; (void)src_port; (void)matched;
 #endif
@@ -311,7 +324,19 @@ int qrtr_resume_tx(struct qrtr_state *q, uint32_t node, uint32_t port)
     if (f) f->pending = 0;
     q->resumes_received++;
 #ifdef KERNEL
-    printf("COACHZ qrtr: resume node %u port %u matched %u pending before %u\n", node, port, f ? 1u : 0u, before);
+    /* fuxi(126): 1st, 2nd, 4th, 8th ... per destination; a resume the flow table
+       does not know is a surprise and always prints. */
+    struct { uint32_t key, count; } static seen[16];
+    const uint32_t rkey = (node << 8) ^ port;
+    uint32_t count = 1;
+    unsigned si;
+    for (si = 0; si < 16u; si++) {
+      if (seen[si].key == rkey && seen[si].count) { count = ++seen[si].count; break; }
+      if (!seen[si].count) { seen[si].key = rkey; seen[si].count = 1; break; }
+    }
+    if (!f || si == 16u || (count & (count - 1u)) == 0u)
+      printf("COACHZ qrtr: resume node %u port %u matched %u pending before %u (%u of this shape)\n", node, port,
+             f ? 1u : 0u, before, count);
     qrtr_confirm_note("resume_rx", node, port, before, 0u, f ? 1u : 0u);
 #endif
     return 1;

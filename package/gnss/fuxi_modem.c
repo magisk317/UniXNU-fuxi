@@ -1311,8 +1311,20 @@ void fuxi_modem_poll(void)
                     const uint32_t node = (uint32_t)h[24] | (uint32_t)h[25] << 8 | (uint32_t)h[26] << 16 | (uint32_t)h[27] << 24;
                     const uint32_t port = (uint32_t)h[28] | (uint32_t)h[29] << 8 | (uint32_t)h[30] << 16 | (uint32_t)h[31] << 24;
                     const uint32_t src = (uint32_t)h[2] | (uint32_t)h[3] << 8 | (uint32_t)h[4] << 16 | (uint32_t)h[5] << 24;
-                    printf("COACHZ qrtr_confirm: confirm_sent node %u port %u pending %u src %u matched 0\n", node, port,
-                           qrtr_flow_pending(&link->qrtr, node, port), src);
+                    /* fuxi(126): one line, then the 2nd, 4th, 8th ... hold-retry that
+                       carried a confirm; the retries themselves keep counting in
+                       link->tx_retried either way. */
+                    struct { uint32_t key, count; } static cs_seen[16];
+                    const uint32_t cs_key = (node << 8) ^ port;
+                    uint32_t cs_count = 1;
+                    unsigned cs_i;
+                    for (cs_i = 0; cs_i < 16u; cs_i++) {
+                        if (cs_seen[cs_i].key == cs_key && cs_seen[cs_i].count) { cs_count = ++cs_seen[cs_i].count; break; }
+                        if (!cs_seen[cs_i].count) { cs_seen[cs_i].key = cs_key; cs_seen[cs_i].count = 1; break; }
+                    }
+                    if (cs_i == 16u || (cs_count & (cs_count - 1u)) == 0u)
+                        printf("COACHZ qrtr_confirm: confirm_sent node %u port %u pending %u src %u matched 0 (%u of this shape)\n",
+                               node, port, qrtr_flow_pending(&link->qrtr, node, port), src, cs_count);
                 }
             }
             link->tx_hold_valid = 0;

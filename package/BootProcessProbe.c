@@ -383,6 +383,37 @@ fuxi_print_user_stack(const char *name, int pid, uint64_t fp)
 	(void)fp;
 }
 
+/* fuxi(126): the quiet gates. A scan row that repeats for the same pid prints
+ * the first and the second time it is seen and then at powers of two (4, 8,
+ * 16, ...), the house idiom from qrtr_send_why. The tables count repeats; they
+ * never hold the right to speak: an unknown pid or a full table prints. */
+static int
+fsc_repeat_gate(uint32_t pid, unsigned which)
+{
+	static struct { uint32_t key; unsigned count; } fsc_gate[2][16];
+	unsigned i;
+	for (i = 0; i < 16u; i++) {
+		if (fsc_gate[which][i].key == pid && fsc_gate[which][i].count) {
+			fsc_gate[which][i].count++;
+			return (fsc_gate[which][i].count & (fsc_gate[which][i].count - 1u)) == 0;
+		}
+		if (!fsc_gate[which][i].count) {
+			fsc_gate[which][i].key = pid;
+			fsc_gate[which][i].count = 1;
+			return 1;
+		}
+	}
+	return 1; /* the table is full: print rather than hide */
+}
+
+/* fuxi(126): the per-scan process roster is a heartbeat over every live process.
+ * A pid speaks the first time it is seen and on every scan while its name is
+ * watched; later repeats fold into the suppressed count the [fuxi-snap] row
+ * carries. A hash collision counts as a first sight: the roster never hides a
+ * new process to save a line. */
+static uint32_t g_fsc_pid_seen[512];
+static uint32_t g_fsc_roster_suppressed;
+
 static int
 scan_proc(proc_t p, void *arg)
 {
@@ -397,7 +428,15 @@ scan_proc(proc_t p, void *arg)
 	{
 		char nb[48];
 		snprintf(nb, sizeof(nb), "[fsc] p=%d %s\n", pid, name != NULL ? name : "?");
-		fuxi_emit(nb);
+		const uint32_t ph = (((uint32_t)pid * 2654435761u) >> 23) & 511u;
+		const int fresh = g_fsc_pid_seen[ph] != (uint32_t)pid;
+		if (fresh)
+			g_fsc_pid_seen[ph] = (uint32_t)pid;
+		if (fresh || watched_index(name) >= 0) {
+			fuxi_emit(nb);
+		} else {
+			g_fsc_roster_suppressed++;
+		}
 	}
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
@@ -569,7 +608,8 @@ scan_proc(proc_t p, void *arg)
 	if (wr) {
 		char cb[48];
 		snprintf(cb, sizeof(cb), "[fsc] p=%d collected\n", wr->pid);
-		fuxi_emit(cb);
+		if (fsc_repeat_gate((uint32_t)wr->pid, 0u))
+			fuxi_emit(cb); /* fuxi(126): 1st, 2nd, 4th, 8th ... sighting */
 	}
 
 	if (wr) {
@@ -620,7 +660,8 @@ scan_proc(proc_t p, void *arg)
 	    wr->main_msg && wr->main_msg < 0x8000000000ull) {
 		char ub[48];
 		snprintf(ub, sizeof(ub), "[fsc] p=%d usrd\n", wr->pid);
-		fuxi_emit(ub);
+		if (fsc_repeat_gate((uint32_t)wr->pid, 1u))
+			fuxi_emit(ub); /* fuxi(126): 1st, 2nd, 4th, 8th ... sighting */
 		struct {
 			uint32_t bits;
 			uint32_t size;
@@ -688,8 +729,8 @@ fuxi_stall_diag_tick(unsigned sec)
 	{
 		char ln[96];
 
-		snprintf(ln, sizeof(ln), "\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u\n",
-		    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks);
+		snprintf(ln, sizeof(ln), "\n[fuxi-snap t=%us] gen=%u procs=%u busy=%u suppressed=%u\n",
+		    sec, gSnap.gen, gSnap.procs_seen, gSnap.busy_tasks, g_fsc_roster_suppressed);
 		printf("%s", ln);
 		fuxi_sbu_log(ln);
 	}
