@@ -262,6 +262,9 @@ typedef struct {
     uint32_t loc_node;
     uint32_t loc_port;
     uint32_t loc_last_tx_ms;
+    uint32_t loc_retry_at_ms; /* knife-115: backoff deadline for rejected START */
+    uint8_t loc_rejects;      /* knife-115: consecutive START rejection counter */
+    uint8_t loc_probe;        /* knife-115: next probe variant (0..3 cycling) */
     uint32_t loc_last_log_ms;
     uint32_t loc_pos_count;
     uint32_t loc_sv_count;
@@ -719,27 +722,36 @@ static void fuxi_gnss_send_utc_time(fuxi_modem_link *link)
     }
 }
 
-static int fuxi_gnss_send_start(fuxi_modem_link *link)
+static int fuxi_gnss_send_start_variant(fuxi_modem_link *link, unsigned variant)
 {
     /* QMI_LOC_START_REQ (0x0022):
      * TLV 0x01 (1B): sessionId = 1
-     * TLV 0x10 (4B): fixRecurrence = 1 (PERIODIC)
-     * TLV 0x12 (4B): intermediateReportState = 1 (ENABLE)
-     * TLV 0x13 (4B): minInterval = 1000 ms
+     * TLV 0x10 (4B): fixRecurrence = 1 (PERIODIC)  [variant 0 only]
+     * TLV 0x12 (4B): intermediateReportState = 1   [variant 0 only]
+     * TLV 0x13 (4B): minInterval = 1000 ms         [variant 0 only]
+     * knife-115: variant 1 = bare session-only, probing whether the modem
+     * rejects the periodicity trio (t119: START -> result=1 err=3/46).
      */
     uint8_t tlvs[32];
     uint16_t off = 0;
     tlvs[off++] = 0x01; tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 1;
-    tlvs[off++] = 0x10; tlvs[off++] = 4; tlvs[off++] = 0;
-    tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
-    tlvs[off++] = 0x12; tlvs[off++] = 4; tlvs[off++] = 0;
-    tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
-    tlvs[off++] = 0x13; tlvs[off++] = 4; tlvs[off++] = 0;
-    tlvs[off++] = (uint8_t)(1000u & 0xffu); tlvs[off++] = (uint8_t)((1000u >> 8) & 0xffu);
-    tlvs[off++] = 0; tlvs[off++] = 0;
+    if (variant == 0u) {
+        tlvs[off++] = 0x10; tlvs[off++] = 4; tlvs[off++] = 0;
+        tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+        tlvs[off++] = 0x12; tlvs[off++] = 4; tlvs[off++] = 0;
+        tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
+        tlvs[off++] = 0x13; tlvs[off++] = 4; tlvs[off++] = 0;
+        tlvs[off++] = (uint8_t)(1000u & 0xffu); tlvs[off++] = (uint8_t)((1000u >> 8) & 0xffu);
+        tlvs[off++] = 0; tlvs[off++] = 0;
+    }
     int rc = fuxi_gnss_send_qmi(link, 0x0022u, tlvs, off);
-    if (rc == 0) printf("[gnss] sent QMI_LOC_START (session=1 periodic 1Hz)\n");
+    if (rc == 0) printf("[gnss] sent QMI_LOC_START (session=1 v=%u)\n", variant);
     return rc;
+}
+
+static int fuxi_gnss_send_start(fuxi_modem_link *link)
+{
+    return fuxi_gnss_send_start_variant(link, 0u);
 }
 
 static volatile uint32_t gGnssDisplayOn = 1u;
@@ -755,6 +767,15 @@ static int fuxi_gnss_send_stop(fuxi_modem_link *link)
     uint8_t tlvs[4] = { 0x01u, 1u, 0u, 1u };
     int rc = fuxi_gnss_send_qmi(link, 0x0023u, tlvs, 4u);
     if (rc == 0) printf("[gnss] sent QMI_LOC_STOP (screen off)\n");
+    return rc;
+}
+
+static int fuxi_gnss_send_stop_clear(fuxi_modem_link *link)
+{
+    /* knife-115 probe: clear a possibly stale modem-side session before re-START. */
+    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 1u };
+    int rc = fuxi_gnss_send_qmi(link, 0x0023u, tlvs, 4u);
+    if (rc == 0) printf("[gnss] sent QMI_LOC_STOP (probe stale-clear)\n");
     return rc;
 }
 
@@ -774,6 +795,8 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
     }
     if (link->loc_state == 4) {
         link->loc_last_tx_ms = now;
+        link->loc_rejects = 0u;
+        link->loc_probe = 0u;
         if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
         return;
     }
@@ -787,9 +810,22 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
             (void)fuxi_gnss_send_reg_events(link);
         }
     } else if (link->loc_state == 2) {
-        if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u) {
+        if (link->loc_rejects == 0u) {
+            if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u &&
+                fuxi_gnss_send_start_variant(link, 0u) == 0) link->loc_last_tx_ms = now;
+            return;
+        }
+        /* knife-115: START was rejected -> exponential backoff (6/12/24/48 s)
+         * rotating probe variants so the log names the disliked knob. */
+        if ((int32_t)(now - link->loc_retry_at_ms) < 0) return;
+        const unsigned v = (unsigned)(link->loc_probe % 4u);
+        if (v == 2u) (void)fuxi_gnss_send_stop_clear(link);
+        if (v == 3u) (void)fuxi_gnss_send_set_op_mode(link);
+        if (fuxi_gnss_send_start_variant(link, (v == 1u) ? 1u : 0u) == 0) {
             link->loc_last_tx_ms = now;
-            (void)fuxi_gnss_send_start(link);
+            link->loc_probe = (uint8_t)(link->loc_probe + 1u);
+            if (link->loc_rejects < 4u) link->loc_rejects++;
+            link->loc_retry_at_ms = now + (3000u << link->loc_rejects);
         }
     }
 }
@@ -825,7 +861,15 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
         } else if (msg_id == 0x0022u && result == 0u) {
             link->loc_state = 3;
+            link->loc_rejects = 0u;
+            link->loc_probe = 0u;
             printf("[gnss] QMI_LOC session active\n");
+        } else if (msg_id == 0x0022u && result != 0u) {
+            /* knife-115: first rejection arms the ladder (err=3/46 forever as of t119) */
+            if (link->loc_rejects == 0u) {
+                link->loc_rejects = 1u;
+                link->loc_retry_at_ms = fuxi_modem_now_ms() + 6000u;
+            }
         }
         return;
     }
