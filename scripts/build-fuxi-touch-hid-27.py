@@ -640,6 +640,76 @@ def main():
         *video_objects,
         *bt_objects,
     ]
+    # t129-slab-trim (see tmp/t26/t129-prelink/PORTFOLIO.md): FUXI_TOUCHHID_EXCLUDE takes a
+    # comma list of wifi|video|sensors|bluetooth|camera and drops those member families from
+    # libFuxiTouchHid.a, linking a generated stubs object so the board glue that still calls
+    # their entry points (HidInputProbe launchers, FuxiBacklight/FuxiButtonProbe WCN power and
+    # display hooks, BluetoothProbe WCN/stats reads, LegacyDisplayProbe diagnostics, the
+    # NativeHidInput sensor-mode plumbing) links unchanged against no-op / zero-table forms.
+    # Unset keeps the archive exactly as before.
+    slab_exclude = {f.strip() for f in os.environ.get('FUXI_TOUCHHID_EXCLUDE', '').split(',') if f.strip()}
+    if slab_exclude:
+        slab_fams = {
+            'wifi': ('ath12k', 'w7_', 'mac80211', 'cfg80211', 'generated_cfg80211', 'nw_', 'mhi_',
+                     'MhiBoot', 'WifiProbe', 'WifiNet', 'WifiAwdl', 'FuxiWifiGlue', 'crypto_aes',
+                     'arc4', 'qmi_', 'lx_rt', 'rbtree'),
+            'video': ('Iris', 'iris_', 'VtHost', 'VtParavirt', 'VideoProbe', 'VideoToolboxProbe',
+                      'Sm8550VideoCc', 'Sm8550AppsSmmu'),
+            'sensors': ('Sensors', 'fuxi_sensors', 'FuxiSensors', 'FuxiSpuClient'),
+            'bluetooth': ('qbt_', 'btqca', 'BluetoothProbe', 'Sm8550QupDma', 'Sm8550GeniUart'),
+            'camera': ('FuxiCameraProbe', 'FuxiCameraService', 'FuxiCamSensorProbe'),
+        }
+        require(slab_exclude <= set(slab_fams),
+                f'FUXI_TOUCHHID_EXCLUDE unknown families {sorted(slab_exclude - set(slab_fams))}')
+        slab_stubs = {
+            'wifi': [
+                '.globl _sheng_wifi_probe\n_sheng_wifi_probe:\n ret',
+                '.globl _fuxi_wifi_display_power\n_fuxi_wifi_display_power:\n ret',
+                '.globl _sheng_wcn_power_get\n_sheng_wcn_power_get:\n mov w0, #0\n ret',
+                '.globl _sheng_wcn_power_put\n_sheng_wcn_power_put:\n mov w0, #0\n ret',
+                '.globl _sheng_wcn_power_owners\n_sheng_wcn_power_owners:\n mov w0, #0\n ret',
+                '.globl _native_wifi_stats\n_native_wifi_stats:\n .zero 116',
+                '.globl _native_wifi_ep\n_native_wifi_ep:\n .zero 64',
+                '.globl _native_wifi_mhi\n_native_wifi_mhi:\n .zero 64',
+            ],
+            'video': [],
+            'sensors': [
+                '.globl _sns_hid_personalities\n_sns_hid_personalities:\n mov w0, #0\n ret',
+                '.globl _fuxi_sensors_start\n_fuxi_sensors_start:\n ret',
+                '.globl _fuxi_sensors_display_power\n_fuxi_sensors_display_power:\n ret',
+                '.globl _fuxi_sensor_descriptor\n_fuxi_sensor_descriptor:\n mov x0, #0\n ret',
+                '.globl _fuxi_sensor_product\n_fuxi_sensor_product:\n mov x0, #0\n ret',
+                '.globl _fuxi_sensor_hid_feature\n_fuxi_sensor_hid_feature:\n ret',
+                '.globl _fuxi_sensor_hid_set_sink\n_fuxi_sensor_hid_set_sink:\n ret',
+                '.globl _fuxi_spu_client_open\n_fuxi_spu_client_open:\n mov w0, #0x2c3\n'
+                ' movk w0, #0xe000, lsl 16\n ret',
+                '.globl __GLOBAL__sub_I_FuxiSpuClient.cpp\n'
+                '__GLOBAL__sub_I_FuxiSpuClient.cpp:\n ret',
+            ],
+            'bluetooth': [
+                '.globl _sheng_bluetooth_probe\n_sheng_bluetooth_probe:\n ret',
+                '.globl _sheng_bt_set_awdl_coex\n_sheng_bt_set_awdl_coex:\n ret',
+            ],
+            'camera': [
+                '.globl _fuxi_cam_sensor_probe\n_fuxi_cam_sensor_probe:\n ret',
+            ],
+        }
+        keep, dropped = [], []
+        for obj in objects:
+            if any(obj.name.startswith(slab_fams[f]) for f in slab_exclude):
+                dropped.append(obj.name)
+            else:
+                keep.append(obj)
+        require(dropped, f'FUXI_TOUCHHID_EXCLUDE {sorted(slab_exclude)} dropped nothing')
+        stub_body = ['.text']
+        for f in sorted(slab_exclude):
+            stub_body += slab_stubs[f]
+        stub_src = OUT / 'fuxi-slab-stubs.S'
+        stub_src.write_text('\n'.join(stub_body) + '\n')
+        stub_obj = OUT / 'fuxi-slab-stubs.o'
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', ios_sdk, '-c', stub_src, '-o', stub_obj])
+        objects = keep + [stub_obj]
+        print(f'SLAB-TRIM dropped {len(dropped)} objects ({sorted(slab_exclude)}); stubs {stub_obj.name}')
     run(['xcrun', 'ar', 'rcs', archive, *objects])
     (OUT / 'build-report.json').write_text(json.dumps({
         'kernelcache_sha256': hid_abi['kernelcache_sha256'],
