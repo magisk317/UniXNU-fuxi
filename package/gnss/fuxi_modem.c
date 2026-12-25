@@ -939,7 +939,9 @@ static void fuxi_gnss_send_utc_time(fuxi_modem_link *link)
 static int fuxi_gnss_send_start_variant(fuxi_modem_link *link, unsigned variant)
 {
     /* QMI_LOC_START_REQ (0x0022):
-     * TLV 0x01 (1B): sessionId = 1
+     * TLV 0x01 (1B): sessionId = 0  [fuxi(139): was 1; venus heal probe
+     *   sends sess=0 (venus_gnss_probe.c:541/:546) - their START and ours
+     *   differed by this byte alone (REPORT_T126 2). STOP follows in E3/E4.]
      * TLV 0x10 (4B): fixRecurrence = 1 (PERIODIC)  [variant 0 only]
      * TLV 0x12 (4B): intermediateReportState = 1   [variant 0 only]
      * TLV 0x13 (4B): minInterval = 1000 ms         [variant 0 only]
@@ -948,7 +950,8 @@ static int fuxi_gnss_send_start_variant(fuxi_modem_link *link, unsigned variant)
      */
     uint8_t tlvs[32];
     uint16_t off = 0;
-    tlvs[off++] = 0x01; tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 1;
+    tlvs[off++] = 0x01; tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0;
+    /* fuxi(139): session byte 1 -> 0 (venus parity, venus_gnss_probe.c:541). */
     if (variant == 0u) {
         tlvs[off++] = 0x10; tlvs[off++] = 4; tlvs[off++] = 0;
         tlvs[off++] = 1; tlvs[off++] = 0; tlvs[off++] = 0; tlvs[off++] = 0;
@@ -959,7 +962,8 @@ static int fuxi_gnss_send_start_variant(fuxi_modem_link *link, unsigned variant)
         tlvs[off++] = 0; tlvs[off++] = 0;
     }
     int rc = fuxi_gnss_send_qmi(link, 0x0022u, tlvs, off);
-    if (rc == 0) printf("[gnss] sent QMI_LOC_START (session=1 v=%u)\n", variant);
+    /* fuxi(139): literal tracks the byte - the print is lens material. */
+    if (rc == 0) printf("[gnss] sent QMI_LOC_START (session=0 v=%u)\n", variant);
     return rc;
 }
 
@@ -977,8 +981,10 @@ void fuxi_gnss_display_power(bool on)
 
 static int fuxi_gnss_send_stop(fuxi_modem_link *link)
 {
-    /* QMI_LOC_STOP_REQ (0x0023): TLV 0x01 (1B) sessionId = 1 */
-    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 1u };
+    /* QMI_LOC_STOP_REQ (0x0023): TLV 0x01 (1B) sessionId = 0
+       fuxi(139): rides the START flip - stopping sess=1 after starting
+       sess=0 would target a session that never existed. */
+    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 0u };
     int rc = fuxi_gnss_send_qmi(link, 0x0023u, tlvs, 4u);
     if (rc == 0) printf("[gnss] sent QMI_LOC_STOP (screen off)\n");
     return rc;
@@ -986,8 +992,9 @@ static int fuxi_gnss_send_stop(fuxi_modem_link *link)
 
 static int fuxi_gnss_send_stop_clear(fuxi_modem_link *link)
 {
-    /* knife-115 probe: clear a possibly stale modem-side session before re-START. */
-    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 1u };
+    /* knife-115 probe: clear a possibly stale modem-side session before re-START.
+       fuxi(139): session literal rides START to 0 (same axis as E3). */
+    uint8_t tlvs[4] = { 0x01u, 1u, 0u, 0u };
     int rc = fuxi_gnss_send_qmi(link, 0x0023u, tlvs, 4u);
     if (rc == 0) printf("[gnss] sent QMI_LOC_STOP (probe stale-clear)\n");
     return rc;
