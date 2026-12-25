@@ -1,16 +1,68 @@
 --- a/bsd/miscfs/bindfs/bind_vfsops.c
 +++ b/bsd/miscfs/bindfs/bind_vfsops.c
-@@ -120,6 +120,10 @@
- static void
- bindfs_stable_boot_uuid(const char *mntonname, uuid_t out)
- {
-+	/* fuxi: cryptex binds under /private/preboot/Cryptexes/ share /private/preboot's UUID, matching native_reported_fsid(). */
-+	if (strncmp(mntonname, "/private/preboot/Cryptexes/", 27) == 0) {
-+		mntonname = "/private/preboot";
+@@ -96,6 +96,7 @@
+ 	VFSATTR_WANTED(vfap, f_files);
+ 	VFSATTR_WANTED(vfap, f_ffree);
+ 	VFSATTR_WANTED(vfap, f_capabilities);
++	VFSATTR_WANTED(vfap, f_uuid);   /* fuxi round 264 */
+ 
+ 	return vfs_getattr(mp, vfap, ctx);
+ }
+@@ -412,7 +413,26 @@
+ 	capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 	capabilities.valid[VOL_CAPABILITIES_FORMAT]        = VOL_CAP_FMT_FAST_STATFS | VOL_CAP_FMT_HIDDEN_FILES;
+ 
++	/* fuxi round 264/266: a volume UUID, the lower volume's. LaunchServices asks /private/preboot and the cryptex binds under it
++	 * for ATTR_VOL_UUID; binds under /private/preboot/Cryptexes/ answer /private/preboot's, as the grafted cryptex of an Apple
++	 * device does (native_reported_fsid in vfs_syscalls.c does the same for the file system ID). */
++	static uuid_t preboot_uuid;
++	static int preboot_uuid_known;
++	bool lower_uuid = false;
++	uuid_t uuid = {0};
+ 	if (bindfs_vfs_getlowerattr(vnode_mount(bind_mp->bindm_lowerrootvp), &vfa, ctx) == 0) {
++		if (VFSATTR_IS_SUPPORTED(&vfa, f_uuid)) {
++			memcpy(uuid, vfa.f_uuid, sizeof(uuid));
++			lower_uuid = true;
++			if (strcmp(sp->f_mntonname, "/private/preboot") == 0) {
++				memcpy(preboot_uuid, uuid, sizeof(uuid));
++				preboot_uuid_known = 1;
++			}
++		}
++		if (strncmp(sp->f_mntonname, "/private/preboot/Cryptexes/", 27) == 0 && preboot_uuid_known) {
++			memcpy(uuid, preboot_uuid, sizeof(uuid));
++			lower_uuid = true;
++		}
+ 		if (VFSATTR_IS_SUPPORTED(&vfa, f_capabilities)) {
+ 			memcpy(&capabilities, &vfa.f_capabilities, sizeof(capabilities));
+ 			/* File IDs are the lower file system's and bindfs_vget resolves them, so its persistent object IDs and paths
+@@ -493,13 +513,13 @@
+ 		vol_attributes_attr_t * volattr = &vfap->f_attributes;
+ 
+ 		volattr->validattr.commonattr = 0;
+-		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->validattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->validattr.dirattr    = 0;
+ 		volattr->validattr.fileattr   = 0;
+ 		volattr->validattr.forkattr   = 0;
+ 
+ 		volattr->nativeattr.commonattr = 0;
+-		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES;
++		volattr->nativeattr.volattr    = ATTR_VOL_NAME | ATTR_VOL_CAPABILITIES | ATTR_VOL_ATTRIBUTES | (lower_uuid ? ATTR_VOL_UUID : 0);
+ 		volattr->nativeattr.dirattr    = 0;
+ 		volattr->nativeattr.fileattr   = 0;
+ 		volattr->nativeattr.forkattr   = 0;
+@@ -507,6 +527,11 @@
+ 		VFSATTR_SET_SUPPORTED(vfap, f_attributes);
+ 	}
+ 
++	if (VFSATTR_IS_ACTIVE(vfap, f_uuid) && lower_uuid) {
++		memcpy(vfap->f_uuid, uuid, sizeof(uuid));
++		VFSATTR_SET_SUPPORTED(vfap, f_uuid);
 +	}
- 	const uint64_t hi = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-hi:", mntonname);
- 	const uint64_t lo = bindfs_fnv1a64("unixnu-bindfs-vol-uuid-lo:", mntonname);
- 	for (int i = 0; i < 8; ++i) {
++
+ 	if (VFSATTR_IS_ACTIVE(vfap, f_vol_name)) {
+ 		/* The name of the volume is the same as the directory we mounted on */
+ 		coveredvp = vfs_vnodecovered(mp);
 --- a/bsd/miscfs/bindfs/bind_vnops.c
 +++ b/bsd/miscfs/bindfs/bind_vnops.c
 @@ -85,6 +85,8 @@
@@ -61,9 +113,9 @@
  		ab.actual.commonattr |= ATTR_CMN_FSID;
  	}
  	if (alp->commonattr & ATTR_CMN_OBJTYPE) {
-@@ -1793,15 +1795,13 @@
- 		} else
- #endif
+@@ -1766,15 +1768,13 @@
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
  		if (mp) { /* caller needs real devid */
 -			ATTR_PACK4((*abp),
 -			    mp->mnt_vfsstat.f_fsid.val[0]);
@@ -79,9 +131,9 @@
  			abp->actual.commonattr |= ATTR_CMN_DEVID;
  		} else if (VATTR_IS_SUPPORTED(vap, va_devid)) {
  			ATTR_PACK4((*abp), vap->va_devid);
-@@ -1818,15 +1818,13 @@
- 		} else
- #endif
+@@ -1785,15 +1785,13 @@
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
  		if (mp) { /* caller needs real fsid */
 -			ATTR_PACK8((*abp),
 -			    mp->mnt_vfsstat.f_fsid);
@@ -97,9 +149,9 @@
  			abp->actual.commonattr |= ATTR_CMN_FSID;
  		} else if (!return_valid || pack_invalid) {
  			fsid_t fsid = {{0}};
-@@ -2537,12 +2535,10 @@
- 		} else
- #endif
+@@ -2495,12 +2493,10 @@
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
  		if (mp) {
 -			ATTR_PACK4((*abp),
 -			    mp->mnt_vfsstat.f_fsid.val[0]);
@@ -112,9 +164,9 @@
  			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
  		} else if (VATTR_IS_SUPPORTED(vap, va_fsid)) {
  			ATTR_PACK4((*abp), vap->va_fsid);
-@@ -2560,12 +2556,10 @@
- 		} else
- #endif
+@@ -2512,12 +2508,10 @@
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
  		if (mp) {
 -			ATTR_PACK8((*abp),
 -			    mp->mnt_vfsstat.f_fsid);
