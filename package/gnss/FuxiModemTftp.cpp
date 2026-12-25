@@ -62,6 +62,10 @@ struct TftpPartition {
 };
 static struct TftpPartition *gPart;
 static FatVolume *gVolume;
+static struct TftpPartition *gPart2;
+static FatVolume *gVolume2;
+static const char *gVol1Name = "modem";
+static const char *gVol2Name = "none";
 static uint32_t gOpens, gCloses, gReads, gBytes, gRefused, gMissing;
 
 /* Reads the volume out of the partition, the same way the firmware reader does. */
@@ -112,10 +116,74 @@ static int mountVolume(void)
         if (!v) {IOFreeType(p, struct TftpPartition); return ENOMEM;}
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
         if (rc) {IOFreeType(v, FatVolume); v = NULL;}
-        else {gPart = p; gVolume = v; return 0;}
+        else {gPart = p; gVolume = v; gVol1Name = names[i]; return 0;}
     }
     IOFreeType(p, struct TftpPartition);
     return rc;
+}
+
+/* Mounts the modem's fs partition, once, the first one that is a FAT volume.
+ * Read-only like everything here; nothing in this adapter reaches the modem's storage. */
+static void mountSecondary(void)
+{
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    if (!native_ufs_part_find || !native_ufs_part_read) return;
+    static const char *const names[] = {"modem_fs2_a", "modem_fs2_b", "modem_fs2",
+                                        "modem_fs1_a", "modem_fs1_b", "modem_fs1"};
+    for (unsigned i = 0; i < 6; ++i) {
+        struct TftpPartition *p2 = static_cast<struct TftpPartition *>(IOMallocType(struct TftpPartition));
+        if (!p2) return;
+        uint64_t blocks = 0;
+        if (!native_ufs_part_find(names[i], &p2->lun, &p2->first, &blocks)) {
+            IOFreeType(p2, struct TftpPartition);
+            continue;
+        }
+        p2->cached = UINT64_MAX;
+        FatVolume *v = static_cast<FatVolume *>(IOMallocType(FatVolume));
+        if (!v) { IOFreeType(p2, struct TftpPartition); return; }
+        if (fat_mount(v, blocks * 4096, partitionRead, p2)) {
+            IOFreeType(v, FatVolume);
+            IOFreeType(p2, struct TftpPartition);
+            printf("FUXI_TFTP: %s is not a FAT volume we can read\n", names[i]);
+            continue;
+        }
+        gPart2 = p2;
+        gVolume2 = v;
+        gVol2Name = names[i];
+        printf("FUXI_TFTP: the second volume is %s (%llu bytes)\n", names[i],
+               static_cast<unsigned long long>(blocks * 4096));
+        return;
+    }
+    printf("FUXI_TFTP: no fs partition carried a FAT volume\n");
+}
+
+struct ListPrint { const char *vol; unsigned left; };
+
+static void listPrint(void *context, const char *name, uint32_t size, uint8_t directory)
+{
+    struct ListPrint *lp = static_cast<ListPrint *>(context);
+    if (!lp->left) return;
+    lp->left--;
+    printf("FUXI_TFTP:   [%s] %s%s (%u bytes)\n", lp->vol, name, directory ? "/" : "", size);
+}
+
+/* Lists the directory the missed file asked beside, so absent and present-but-
+ * unmatchable stop looking alike. The last-slash hunt is by hand: kernel libc. */
+static void listParent(FatVolume *v, const char *vol, const char *local)
+{
+    if (!v) return;
+    const size_t length = strlen(local);
+    size_t slash = 0;
+    for (size_t i = 0; i < length; ++i) if (local[i] == '/') slash = i + 1u;
+    if (!slash || slash >= 256) return;
+    char dir[256];
+    memcpy(dir, local, slash - 1u);
+    dir[slash - 1u] = 0;
+    struct ListPrint lp = { vol, 64u };
+    const int rc = fat_ls(v, dir, listPrint, &lp, 64u);
+    printf("FUXI_TFTP:   [%s] listing of %s rc=%d\n", vol, dir, rc);
 }
 
 /* Turns the modem's own path into the path in the volume.
@@ -154,6 +222,7 @@ struct TftpFile {
        looked up by that name on every read, so a later write that moves the store's buffer cannot leave the
        handle pointing into the old one. */
     uint8_t written;
+    uint8_t vol2;  /* knife-123: the bytes live on the second volume */
     char written_name[256];
 };
 
@@ -287,17 +356,28 @@ static int tftpOpen(void *context, const char *path, uint32_t path_length, void 
         return mapped;
     }
     FatFile file;
-    const int found = fat_open(gVolume, local, &file);
+    int found = fat_open(gVolume, local, &file);
+    uint8_t from2 = 0;
+    if (found == FatNotFound) {
+        mountSecondary();
+        if (gVolume2 && fat_open(gVolume2, local, &file) == 0) { found = 0; from2 = 1; }
+    }
     if (found) {
         gMissing++;
         printf("FUXI_TFTP: the modem asked for %s, and the volume does not have it\n", local);
+        if (found == FatNotFound) {
+            listParent(gVolume, gVol1Name, local);
+            listParent(gVolume2, gVol2Name, local);
+        }
         return found == FatNotFound ? ENOENT : EIO;
     }
     if (file.directory) return EISDIR;
+    if (from2) printf("FUXI_TFTP: %s served from %s\n", local, gVol2Name);
     TftpFile *f = static_cast<TftpFile *>(IOMallocType(TftpFile));
     if (!f) return ENOMEM;
     f->file = file;
     f->size = file.size;
+    f->vol2 = from2;
     *handle = f;
     gOpens++;
     printf("FUXI_TFTP: the modem asked for %s, and the volume has it (%llu bytes)\n", local,
@@ -316,7 +396,7 @@ static int tftpRead(void *context, void *handle, uint64_t offset, void *to, uint
         struct TftpWritten *w = writtenFind(f->written_name, (uint32_t)strlen(f->written_name));
         if (!w || offset + length > w->size) return EIO;
         memcpy(to, w->data + offset, length);
-    } else if (length && fat_read(gVolume, &f->file, offset, to, length)) {
+    } else if (length && fat_read(f->vol2 ? gVolume2 : gVolume, &f->file, offset, to, length)) {
         return EIO;
     }
     gReads++;
