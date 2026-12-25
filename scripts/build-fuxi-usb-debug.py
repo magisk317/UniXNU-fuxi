@@ -1223,6 +1223,19 @@ static int fuxi_usb_power_on(void)
         raise SystemExit('fuxi(96): halt-hold anchor count '
                          + str(dbg_text.count(f96_anchor)))
     dbg_text = dbg_text.replace(f96_anchor, f96_c + f96_anchor, 1)
+    # fuxi(97): CSFTRST-reset audit dumps bracketing dwc3_init
+    f97_c = '        /* fuxi(97): pre-init device-CSR and event-DMA dump at the\n         * halted stop, next to the knife-96 scrub. */\n            if (native.usb_va) {\n                volatile uint32_t *v97;\n                unsigned int i97, o97;\n                unsigned sh97;\n                char fl97[2];\n                static const unsigned f97off[12] = {\n                    0xc700u, 0xc800u, 0xc704u, 0xc70cu, 0xc200u,\n                    0xc400u, 0xc408u, 0xc410u, 0xc418u,\n                    0xc420u, 0xc428u, 0xc430u\n                };\n                v97 = (volatile uint32_t *)(uintptr_t)native.usb_va;\n                fuxi_sbu_log("Q97 halt ");\n                for (i97 = 0; i97 < 12u; i97++) {\n                    o97 = f97off[i97];\n                    for (sh97 = 32u; sh97 > 0u; sh97 -= 4u) {\n                        fl97[0] = "0123456789abcdef"[(v97[o97 >> 2]\n                                                      >> (sh97 - 4u)) & 0xFu];\n                        fl97[1] = \'\\0\'; fuxi_sbu_log(fl97);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n'
+    f98_c = '        /* fuxi(97): same twelve words after CSFTRST+start; any\n         * field identical to Q97 that should reset did not. */\n            if (native.usb_va) {\n                volatile uint32_t *v97;\n                unsigned int i97, o97;\n                unsigned sh97;\n                char fl97[2];\n                static const unsigned f97off[12] = {\n                    0xc700u, 0xc800u, 0xc704u, 0xc70cu, 0xc200u,\n                    0xc400u, 0xc408u, 0xc410u, 0xc418u,\n                    0xc420u, 0xc428u, 0xc430u\n                };\n                v97 = (volatile uint32_t *)(uintptr_t)native.usb_va;\n                fuxi_sbu_log("Q98 post ");\n                for (i97 = 0; i97 < 12u; i97++) {\n                    o97 = f97off[i97];\n                    for (sh97 = 32u; sh97 > 0u; sh97 -= 4u) {\n                        fl97[0] = "0123456789abcdef"[(v97[o97 >> 2]\n                                                      >> (sh97 - 4u)) & 0xFu];\n                        fl97[1] = \'\\0\'; fuxi_sbu_log(fl97);\n                    }\n                    fuxi_sbu_log(" ");\n                }\n                fuxi_sbu_log("\\n");\n            }\n'
+    f97_anchor = 'fuxi_sleep92(300000);'
+    f98_anchor = 'fuxi_sbu_log("Q75 restart rc=");'
+    if dbg_text.count(f97_anchor) != 1:
+        raise SystemExit('fuxi(97): sleep anchor count '
+                         + str(dbg_text.count(f97_anchor)))
+    if dbg_text.count(f98_anchor) != 1:
+        raise SystemExit('fuxi(97): restart-print anchor count '
+                         + str(dbg_text.count(f98_anchor)))
+    dbg_text = dbg_text.replace(f97_anchor, f97_c + f97_anchor, 1)
+    dbg_text = dbg_text.replace(f98_anchor, f98_c + f98_anchor, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
