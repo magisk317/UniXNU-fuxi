@@ -694,7 +694,7 @@ static void fuxiUartCmdThread(void *, wait_result_t) {
     IOSleep(5000);
     for (unsigned round = 0;; ++round) {
         fuxi_uart_cmd_poll();
-        if ((round % 150) == 149) {
+        if ((round % 3000) == 2999) {	/* knife-108: 10 ms ticks keep 30 s hb */
             char hb[80];
             unsigned ucmd_arm = 0;  /* fuxi(107): S-engine arm bit */
             /* fuxi(106): dual-face + telemetry (sbu state, RX total). The old
@@ -705,7 +705,7 @@ static void fuxiUartCmdThread(void *, wait_result_t) {
             printf("%s", hb);
             fuxi_sbu_log(hb);
         }
-        IOSleep(200);
+        IOSleep(10);	/* knife-108: 200 ms left coverage holes (t112) */
     }
     thread_terminate(current_thread());
 }

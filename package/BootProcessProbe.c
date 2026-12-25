@@ -1324,8 +1324,25 @@ fuxi_uart_cmd_poll(void)
 		sbu_lazy_init_locked();
 		sbu_tx_unlock();
 	}
+	/* knife-108: coverage over cleverness. Whenever nothing is pending in
+	 * the cache or the FIFO, (re-)write START_READ under the lock - even if
+	 * S_ACTIVE claims to be set: a doomed pending command must not be
+	 * trusted to survive to the next burst (t112: every 10 B shot lost its
+	 * first 8 bytes; the SE only ever had the trailing word). */
+	if (g_sbu_state == 1 && g_rx_cached_cnt == 0 &&
+	    (g_sbu[SBU_RX_FIFO_STATUS / 4] & SBU_RX_WC_MASK) == 0) {
+		sbu_tx_lock();
+		sbu_rx_arm();
+		sbu_tx_unlock();
+	}
 	while (n < (int)sizeof(chunk) && sbu_receive_ready()) {
 		chunk[n++] = (char)sbu_receive_data();
+	}
+	if (n > 0 && g_sbu_state == 1 && g_rx_cached_cnt == 0 &&
+	    (g_sbu[SBU_RX_FIFO_STATUS / 4] & SBU_RX_WC_MASK) == 0) {
+		sbu_tx_lock();		/* knife-108: same-call re-arm after drain */
+		sbu_rx_arm();
+		sbu_tx_unlock();
 	}
 	if (n > 0) {
 		g_uart_rx_total += (unsigned)n;	/* fuxi(106) */
