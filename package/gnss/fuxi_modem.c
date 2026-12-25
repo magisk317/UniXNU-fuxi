@@ -865,6 +865,36 @@ static int fuxi_gnss_send_set_op_mode(fuxi_modem_link *link)
     return rc;
 }
 
+/* fuxi(131): the engine-lock sandwich. OWNER directive per libqmi
+ * citation: wire NONE = 1 (libqmi qmi-service-loc.json:816-827 TLV 0x01
+ * "Lock Type" + qmi-enums-loc.h:576; CAF location_service_v02.h:4746
+ * eQMI_LOC_LOCK_NONE_V02 = 1 - both wire-facing tables 1-based; a 0 is
+ * out of range and would draw err=3. Single flip surface. */
+#define FUXI_LOC_ENGINE_LOCK_NONE 1u
+
+static int fuxi_gnss_send_get_engine_lock(fuxi_modem_link *link, const char *tag)
+{
+    /* QMI_LOC_GET_ENGINE_LOCK_REQ (0x003B), no request TLVs (CAF
+     * placeholder struct location_service_v02.h:4799-4815; libqmi json
+     * lists none). Zero-write: a read of the lock, nothing else. */
+    int rc = fuxi_gnss_send_qmi(link, 0x003Bu, (const uint8_t *)"", 0);
+    if (rc == 0) printf("[gnss] %s txn=%u\n", tag, (unsigned)link->loc_txn);
+    return rc;
+}
+
+static int fuxi_gnss_send_set_engine_lock(fuxi_modem_link *link)
+{
+    /* QMI_LOC_SET_ENGINE_LOCK_REQ (0x003A): TLV 0x01 "Lock Type" (4B LE)
+     * = NONE(1). The modem's supported-msgs bitmap claims 0x3A/0x3B
+     * (t125 L1777). */
+    uint8_t tlvs[7];
+    tlvs[0] = 0x01; tlvs[1] = 4; tlvs[2] = 0;
+    tlvs[3] = FUXI_LOC_ENGINE_LOCK_NONE; tlvs[4] = 0; tlvs[5] = 0; tlvs[6] = 0;
+    int rc = fuxi_gnss_send_qmi(link, 0x003Au, tlvs, sizeof tlvs);
+    if (rc == 0) printf("[gnss] SETLOCK txn=%u\n", (unsigned)link->loc_txn);
+    return rc;
+}
+
 static void fuxi_gnss_send_utc_time(fuxi_modem_link *link)
 {
     /* QMI_LOC_INJECT_UTC_TIME_REQ (0x0038):
@@ -1052,7 +1082,7 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
         if (dup) return;
         link->loc_resp_seen = 1;
         link->loc_resp_txn = resp_txn;
-        if (msg_id == 0x001Eu || msg_id == 0x0020u || msg_id == 0x0032u) {
+        if (msg_id == 0x001Eu || msg_id == 0x0020u || msg_id == 0x0032u || msg_id == 0x003Bu) {
             /* knife-123: the answer bodies are the evidence; 0x001E is named by
              * its txn, since both doors answer on the same socket. */
             printf("[gnss] body msg=0x%04x txn=%u%s:%s", msg_id, resp_txn,
@@ -1066,6 +1096,15 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_reg_rejects = 0u;
             link->loc_reg_probe = 0u;
             link->loc_last_tx_ms = fuxi_modem_now_ms();
+            /* fuxi(131): GET, SET(NONE), GET - the first LOC messages
+             * after REG, before every existing probe and the first
+             * START. GET is zero-write; GET2 is the zero-write proof
+             * the SET moved something. Fire and print only: no dispatch
+             * arm matches 0x003A/0x003B, so loc_state cannot move, and
+             * START proceeds whatever the answers are. */
+            (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK");
+            (void)fuxi_gnss_send_set_engine_lock(link);
+            (void)fuxi_gnss_send_get_engine_lock(link, "GETLOCK2");
             (void)fuxi_gnss_send_inform_revision(link);
             (void)fuxi_gnss_get_service_revision(link);
             (void)fuxi_gnss_get_supported_msgs(link);
@@ -1197,6 +1236,32 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
                    link->loc_pos_count, status, loc_status_name(status), valid, tech, h10 / 10u, h10 % 10u, sv_used,
                    link->gnss_fix.sv_tracked, link->gnss_fix.sv_reported,
                    link->gnss_fix.max_snr_x10 / 10u, link->gnss_fix.max_snr_x10 % 10u);
+        }
+    } else if (msg_id == 0x003Bu) {
+        /* fuxi(131): the GET ENGINE LOCK answer lane. lockType is
+         * TLV 0x10 guint32 (libqmi qmi-service-loc.json:846-858; CAF
+         * qmiLocGetEngineLockIndMsgT_v02 location_service_v02.h:4822-
+         * 4859). Raw hex first, then the decode; with fuxi(132) in the
+         * tree the late-answer lane may consume the frame before this
+         * arm (it hexdumps too). Print/parse only - no loc_state. */
+        printf("[gnss] GETLOCK body len=%u:", length);
+        for (uint32_t i = 7u; i < length && i < 7u + 40u; ++i) printf(" %02x", body[i]);
+        printf("\n");
+        const uint8_t *q = body + 7u;
+        const uint8_t *qend = body + length;
+        while (q + 3 <= qend) {
+            const uint8_t tag = q[0];
+            const uint16_t n = loc_rd16(q + 1);
+            q += 3;
+            if (q + n > qend) break;
+            if (tag == 0x10u && n >= 4u) {
+                const unsigned lt = (unsigned)loc_rd32(q);
+                printf("[gnss] GETLOCK lockType=%u (%s)\n", lt,
+                       lt == 1u ? "NONE - not locked"
+                       : (lt >= 2u && lt <= 4u) ? "LOCKED (2=MI 3=MT 4=ALL)"
+                                                : "out of range");
+            }
+            q += n;
         }
     } else {
         printf("[gnss] LOC indication 0x%04x len=%u (not parsed)\n", msg_id, length);
