@@ -470,6 +470,7 @@ static void fuxi_eusb2_dump(char *buf, unsigned int cap)
         unsigned int k = 0;
         const char *pre = "QUD-DIAG phy 0x";
         while (*pre) key[k++] = *pre++;
+        key[k++] = "0123456789abcdef"[(offs[i] >> 8) & 0xfu];
         key[k++] = "0123456789abcdef"[(offs[i] >> 4) & 0xfu];
         key[k++] = "0123456789abcdef"[offs[i] & 0xfu];
         key[k++] = '='; key[k++] = 0;
@@ -719,11 +720,14 @@ static int fuxi_qmp_bringup(void)
     unsigned i, t80, v80;
 
     va = ml_io_map((vm_offset_t)0x088e8000u, 0x3000u);
-    if (!va) return 0;
+    if (!va) { fuxi_sbu_log("Q82MF "); return 0; }
     q = (volatile uint32_t *)(uintptr_t)va;
+    fuxi_sbu_log("Q82A ");
     fuxi_bcr_toggle(0x50000, 10);
+    fuxi_sbu_log("Q82B ");
     fuxi_bcr_toggle(0x50004, 10);
-    if (!fuxi_gdsc(FUXI_GDSCR_PHY)) return 0;
+    fuxi_sbu_log("Q82C ");
+    if (!fuxi_gdsc(FUXI_GDSCR_PHY)) { fuxi_sbu_log("Q82PF "); return 0; }
     extern void fuxi_sbu_log(const char *);
     fuxi_sbu_log("Q80G ");
     if (!fuxi_rcg(0x39070, 0)) return 0;
@@ -848,6 +852,11 @@ static int fuxi_usb_power_on(void)
     FUXI_STEP(0x20000u);
     { int r82 = fuxi_qmp_bringup(); fuxi_sbu_log(r82 ? "Q81QOK " : "Q81QTO ");
       if (r82) FUXI_STEP(0x40000000u); else FUXI_STEP(0x80000000u); }
+    { unsigned h83; static const char *hb83[12] = {"00","01","02","03",
+        "04","05","06","07","08","09","10","11"};
+      for (h83 = 0; h83 < 12u; h83++) { fuxi_sbu_log("Q82HB ");
+          fuxi_sbu_log(hb83[h83]); fuxi_sbu_log(" ");
+          delay_us(0, 500000); } }
     fuxi_core_glue();
     return 1;
 }
