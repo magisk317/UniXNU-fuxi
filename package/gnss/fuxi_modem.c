@@ -283,6 +283,7 @@ typedef struct {
     uint8_t loc_resp_seen;    /* knife-120: the ledger holds a txn */
     uint16_t sup_txn_loc;     /* knife-123: the txn of the LOC door's 0x001E request */
     uint8_t loc_ba_sent;      /* fuxi(141): the 0x00BA claim has been sent (per door address) */
+    uint8_t loc_start_pending; /* fuxi(144): burst START refused by the qrtr window - retry standalone */
     uint8_t loc_lock_step;    /* fuxi(142): PA-window sniper ladder 0=idle 1=GET answered->SET 2=SET answered->GET2 */
     /* fuxi(132): the last eight LOC-door requests sent (msg id and txn side by
        side, ring-buffered). A ctrl=0x04 frame wearing one of these msg ids is
@@ -365,6 +366,7 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_state = 0;
             link->loc_last_tx_ms = 0;
             link->loc_ba_sent = 0;  /* fuxi(141): new door address wipes the master seat */
+            link->loc_start_pending = 0;  /* fuxi(144): a new door may open a fresh window */
             link->loc_lock_step = 0;  /* fuxi(142): the ladder is per-connect too */
             printf("[gnss] LOC available node=%u port=%u instance=%u\n", node, port, instance);
         }
@@ -1067,6 +1069,20 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
             link->loc_ba_sent = 1;
         if (fuxi_gnss_send_reg_events(link) == 0) link->loc_state = 1;
     } else if (link->loc_state == 1) {
+        if (link->loc_start_pending &&
+            (uint32_t)(now - link->loc_last_tx_ms) >= 1500u) {
+            /* fuxi(144): standalone START. Halfway between the 3s REG
+               re-sends every burst member is long answered (t127: all
+               answers arrive within one second), so the qrtr window is
+               empty and a lone START cannot be refused. Reaching state
+               2 hands the session to the knife-115 ladder - the point
+               is to trade SILENCE for an ANSWER. */
+            if (fuxi_gnss_send_start(link) == 0) {
+                link->loc_start_pending = 0u;
+                link->loc_state = 2;
+                link->loc_last_tx_ms = now;
+            }
+        }
         if (link->loc_reg_rejects == 0u) {
             if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u) {
                 link->loc_last_tx_ms = now;
@@ -1183,7 +1199,21 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->sup_txn_loc = link->loc_txn;
             (void)fuxi_gnss_send_set_op_mode(link);
             fuxi_gnss_send_utc_time(link);
-            if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
+            /* fuxi(144): t127 wire-proven - this 11th synchronous member
+               overruns the qrtr window (pending 10) EVERY round, the
+               refusal never reaches state 2, knife-115 (armed on
+               rejected ANSWERS) never sees it, and the 3s REG loop
+               re-fires the whole burst into the same wall (18/18).
+               Requeue instead; while a requeue is outstanding do not
+               waste another doomed depth-11 send. */
+            if (link->loc_start_pending) {
+                /* the tick owns the retry */
+            } else if (fuxi_gnss_send_start(link) == 0) {
+                link->loc_state = 2;
+            } else {
+                link->loc_start_pending = 1u;
+                printf("[gnss] START refused in burst (window) - requeued standalone\\n");
+            }
         } else if (msg_id == 0x0021u && result != 0u) {
             /* knife-117: first REG rejection arms the shape ladder (t121: err=1 forever) */
             if (link->loc_reg_rejects == 0u) {
