@@ -1,0 +1,252 @@
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -23,6 +23,7 @@
+ #include <dev/kmreg_com.h>
+ #include <pexpert/pexpert.h>
+ #include <console/serial_protos.h>
++#include <sys/sysctl.h>
+ 
+ extern int      hz;
+ 
+@@ -48,9 +49,230 @@
+ 
+ extern void     KeyboardOpen(void);
+ 
++/* f129-begin */
++/*
++ * fuxi(129): console tee prefix filter (OWNER ruling: settled OK prints
++ * removed, error/unknown prints added; UART output must be controllable).
++ *
++ * Only userland /dev/console traffic reaches this file; kernel printf goes
++ * vprintf -> consdebug_putc -> PE_kputc and never calls kmoutput, so panic,
++ * corpse and kernel diagnostic output cannot be touched by this filter.
++ *
++ * A line is dropped ONLY if it starts with "FXLOG", the first token after
++ * the timestamp exactly equals a rule name followed by '[', no veto
++ * substring occurs anywhere in the line, and the whole line fit into
++ * TEE_LINE_MAX bytes (over-long lines are always kept).  Kept lines emerge
++ * byte-identical and in stream order: every byte is emitted exactly once,
++ * either as part of a whole kept line (or its streamed tail) or through the
++ * stock single-chunk branch when the filter is disabled.
++ *
++ * State is static; all entry points run under tty_lock(tp) like the rest of
++ * kmoutput().  Counters are plain u64 increments under that same lock.
++ */
++#define TEE_LINE_MAX 1024
++#define TEE_REPORT_EVERY 256            /* summary line every N dropped lines */
++
++struct fuxi_tee_rule {
++	const char      *name;
++	unsigned long   lines;
++	unsigned long   bytes;
++};
++
++static struct fuxi_tee_rule fuxi_tee_rules[] = {
++	/* t125-refreshed table (fuxi(134)): the t123-era eight families above
++	 * hit ZERO in t125; these three are t125's proven chatter heads
++	 * (SpringBoard idle-timer ~319, backboardd AWRemoteClient ~250,
++	 * amsengagementd no-route ~50). */
++	{ "SpringBoard",       0, 0 },
++	{ "backboardd",        0, 0 },
++	{ "amsengagementd",    0, 0 },
++};
++
++/* substring veto: ANY hit anywhere in the line forbids dropping it.
++ * Crash / corpse / launchd-service-death phrasing can never be filtered. */
++static const char *const fuxi_tee_veto[] = {
++	"FATAL", "ERROR:", "Panic", "panic", "PANIC", "crashed", "Corpse",
++	"corpse", "ReportCrash", "Service exited", "service exited",
++	"exited with abnormal", "termination reason", "exiting with signal",
++	"SIGKILL", "SIGSEGV", "SIGABRT", "watchdog",
++};
++
++/* exported (non-static) for a follow-up diag/QUD surface; totals */
++unsigned long fuxi_tee_drop_lines = 0;
++unsigned long fuxi_tee_drop_bytes = 0;
++
++static u_int  fuxi_tee_enabled = 1;
++static u_int  fuxi_tee_state;                   /* 0 collecting, 1 long-line tail */
++static u_int  fuxi_tee_len;
++static u_char fuxi_tee_line[TEE_LINE_MAX];
++static unsigned long fuxi_tee_reported;         /* drop total already reported */
++
++static boolean_t
++fuxi_tee_substring(const u_char *line, u_int len, const char *needle)
++{
++	u_int n = 0, i;
++	const u_char *p;
++
++	while (needle[n] != '\0') {
++		n++;
++	}
++	if (n == 0 || len < n) {
++		return FALSE;
++	}
++	for (p = line; p + n <= line + len; p++) {
++		for (i = 0; i < n; i++) {
++			if (p[i] != (u_char)needle[i]) {
++				break;
++			}
++		}
++		if (i == n) {
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++/*
++ * Return the rule index whose "FXLOG <ts> name[" prefix the line carries and
++ * which carries no veto substring, or -1 to keep the line.
++ */
++static int
++fuxi_tee_line_rule(const u_char *line, u_int len)
++{
++	static const char fx[] = "FXLOG";
++	const u_int fxn = sizeof(fx) - 1;
++	u_int j, k, n, i;
++
++	if (len <= fxn) {
++		return -1;
++	}
++	for (j = 0; j < fxn; j++) {
++		if (line[j] != (u_char)fx[j]) {
++			return -1;
++		}
++	}
++	j = fxn;
++	while (j < len && (line[j] == ' ' || line[j] == '\t')) {
++		j++;
++	}
++	while (j < len && (line[j] == '.' || (line[j] >= '0' && line[j] <= '9') ||
++	    line[j] == ' ' || line[j] == '\t')) {
++		j++;
++	}
++	for (k = 0; k < sizeof(fuxi_tee_rules) / sizeof(fuxi_tee_rules[0]); k++) {
++		const char *name = fuxi_tee_rules[k].name;
++
++		n = 0;
++		while (name[n] != '\0' && j + n < len && line[j + n] == (u_char)name[n]) {
++			n++;
++		}
++		if (name[n] == '\0' && j + n < len && line[j + n] == '[') {
++			for (i = 0; i < sizeof(fuxi_tee_veto) /
++			    sizeof(fuxi_tee_veto[0]); i++) {
++				if (fuxi_tee_substring(line, len, fuxi_tee_veto[i])) {
++					return -1;
++				}
++			}
++			return (int)k;
++		}
++	}
++	return -1;
++}
++
++static void
++fuxi_tee_report(void)
++{
++	unsigned long top = 0;
++	const char      *topname = "none";
++	u_int k;
++	int n;
++	char out[160];
++
++	for (k = 0; k < sizeof(fuxi_tee_rules) / sizeof(fuxi_tee_rules[0]); k++) {
++		if (fuxi_tee_rules[k].lines > top) {
++			top = fuxi_tee_rules[k].lines;
++			topname = fuxi_tee_rules[k].name;
++		}
++	}
++	n = snprintf(out, sizeof(out),
++	    "TEE: dropped lines=%lu bytes=%lu top=%lu(%s)\n",
++	    fuxi_tee_drop_lines, fuxi_tee_drop_bytes, top, topname);
++	if (n > 0) {
++		if (n >= (int)sizeof(out)) {
++			n = (int)sizeof(out) - 1;
++		}
++		console_write(out, n);
++	}
++}
++
++/*
++ * Consume one kmoutput chunk (enabled path).  Every byte of the stream is
++ * emitted exactly once, in order: completed kept lines and the tails of
++ * over-long lines go straight out through console_write() — the same sink
++ * kmoutput() itself uses, so no new locking below this point.  Lines are
++ * decided only when their terminating '\n' arrived inside TEE_LINE_MAX.
++ */
++static void
++fuxi_tee_consume(u_char *buf, int len)
++{
++	unsigned long since;
++	int in, rule;
++	u_char c;
++
++	for (in = 0; in < len; in++) {
++		c = buf[in];
++		if (fuxi_tee_state == 1) {
++			/* tail of a >TEE_LINE_MAX line already flushed as kept */
++			console_write((char *)&c, 1);
++			if (c == '\n') {
++				fuxi_tee_state = 0;
++			}
++			continue;
++		}
++		if (fuxi_tee_len < TEE_LINE_MAX) {
++			fuxi_tee_line[fuxi_tee_len++] = c;
++		}
++		if (c != '\n' && fuxi_tee_len < TEE_LINE_MAX) {
++			continue;
++		}
++		if (c == '\n') {
++			rule = fuxi_tee_line_rule(fuxi_tee_line, fuxi_tee_len);
++			if (rule >= 0) {
++				fuxi_tee_rules[rule].lines++;
++				fuxi_tee_rules[rule].bytes += fuxi_tee_len;
++				fuxi_tee_drop_lines++;
++				fuxi_tee_drop_bytes += fuxi_tee_len;
++				since = fuxi_tee_drop_lines - fuxi_tee_reported;
++				if (since >= TEE_REPORT_EVERY) {
++					fuxi_tee_reported = fuxi_tee_drop_lines;
++					fuxi_tee_report();
++				}
++			} else {
++				console_write((char *)fuxi_tee_line,
++				    (int)fuxi_tee_len);
++			}
++			fuxi_tee_len = 0;
++		} else {
++			/* TEE_LINE_MAX reached with no newline: keep, flush,
++			 * stream the rest of the line byte by byte */
++			console_write((char *)fuxi_tee_line, (int)fuxi_tee_len);
++			fuxi_tee_len = 0;
++			fuxi_tee_state = 1;
++		}
++	}
++}
++/* f129-end */
++SYSCTL_UINT(_kern, OID_AUTO, fuxi_tee_filter, CTLFLAG_RW, &fuxi_tee_enabled, 0,
++    "console tee prefix filter (boot-arg fuxi-tee-filter=0 disables at boot)");
++
+ void
+ kminit(void)
+ {
++	int tee_on = 1;
++
++	if (PE_parse_boot_argn("fuxi-tee-filter", &tee_on, sizeof(tee_on))) {
++		fuxi_tee_enabled = (u_int)tee_on;
++	}
+ 	km_tty[0] = ttymalloc();
+ 	km_tty[0]->t_dev = makedev(12, 0);
+ 	initialized = 1;
+@@ -360,7 +578,9 @@
+ 		 * already masked.  The tee, the QUD backlog ring and DWC3 are
+ 		 * 8-bit clean; pass the raw bytes through.  (The typo
+ 		 * "charatcer" in the deleted comment was Apple's.) */
+-		if (cc > 1) {
++		if (fuxi_tee_enabled) {
++			fuxi_tee_consume(buf, cc);
++		} else if (cc > 1) {
+ 			console_write((char *)buf, cc);
+ 		} else {
+ 			kmputc(tp->t_dev, *buf);
