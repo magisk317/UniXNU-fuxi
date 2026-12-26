@@ -131,11 +131,6 @@ static int fuxiUsbScreenshotCapture(void *cookie, uint8_t *rgb, size_t capacity,
             *dst++ = b;
         }
     }
-    // fuxi(162): E-17 provenance - name the buffer this capture samples (boot GOP vs live
-    // IOSurface target), log line only, frame protocol untouched.
-    printf("[fuxi-dpu] shot src=%p %ux%u stride=%u bytes=%llu\n",
-           (const void *)fb->pixels, fb->width, fb->height, fb->stride,
-           (unsigned long long)fb->bytes);
     *width = fb->width;
     *height = fb->height;
     return 1;
@@ -211,36 +206,10 @@ static uint64_t probeNowUs(void) {
     return ns / 1000;
 }
 
-// fuxi(162): per-flip request attribution (t139). prepare_scanout is the scanout-switch
-// request entry inside the caller's thread context - current_proc() is the requester, no
-// proc_iterate, no locks (probe-kit discipline). Cap 64 (boot does 6 flips; insurance).
-static uint32_t fuxiDpiFlipSeq;
-static volatile int fuxiDpiFlipLastPid = -1;
-static void fuxiDpiFlipLog(void) {
-    if (fuxiDpiFlipSeq >= 64u) {
-        if (fuxiDpiFlipSeq == 64u) printf("[fuxi-dpiflip] seq=64 cap reached (prepare_calls keeps counting)\n");
-        fuxiDpiFlipSeq++;
-        return;
-    }
-    char comm[20] = {};
-    const proc_t proc = current_proc();
-    const int pid = proc ? proc_pid(proc) : -1;
-    if (pid > 0) proc_name(pid, comm, sizeof(comm));
-    fuxiDpiFlipLastPid = pid;
-    printf("[fuxi-dpiflip] seq=%u pid=%d comm=%s gop=0x%llx pipeA=0x%x boot=0x%x flips=%u map=%u t=%us\n",
-           fuxiDpiFlipSeq, pid, comm,
-           (unsigned long long)native_legacy_gop_physical,
-           native_dpu_direct_info[9], native_dpu_direct_info[10],
-           native_legacy_direct[0], native_legacy_direct[1],
-           (unsigned)(probeNowUs() / 1000000ull));
-    fuxiDpiFlipSeq++;
-}
-
 bool native_legacy_prepare_scanout(void) {
     native_legacy_prepare_calls = native_legacy_prepare_calls + 1;
     native_legacy_prepare_reason = 0;
     native_legacy_prepare_attempts = 0;
-    fuxiDpiFlipLog();
     if (ml_at_interrupt_context()) { native_legacy_prepare_reason = 1; return false; }
     if (!ml_get_interrupts_enabled()) { native_legacy_prepare_reason = 2; return false; }
     const uint64_t began = probeNowUs();
@@ -657,10 +626,10 @@ static void fuxiDpuDiagLog(unsigned sec) {
           native_ufs_dpu_live(0), native_ufs_dpu_live(1));
     IOLog("[fuxi-dpu t=%us] hw=0x%x mdp=0x%x pipes=%u(0x%x,0x%x) mask=0x%x ctl=0x%x top=0x%x intfA=0x%x pipeA=0x%x boot=0x%x/%u sz=0x%x fmt=0x%x intf1=%x self=%uus\n",
           sec, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
-    IOLog("[fuxi-dpu t=%us] flips=%u map=%u fail=%u late=%u max=%uus avg=%uus drop=%u fb=%u boot=%u fence=%u(max=%uus to=%u slow=%u) | fmt bgra=%u bga=%u rgha=%u rej=%u(0x%x) dir=%u g8=%u g16=%u c8=%u c16=%u lastcaller=%d\n",
+    IOLog("[fuxi-dpu t=%us] flips=%u map=%u fail=%u late=%u max=%uus avg=%uus drop=%u fb=%u boot=%u fence=%u(max=%uus to=%u slow=%u) | fmt bgra=%u bga=%u rgha=%u rej=%u(0x%x) dir=%u g8=%u g16=%u c8=%u c16=%u\n",
           sec, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[6], d[7], d[8],
           d[9], d[11], d[12], d[13],
-          f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], fuxiDpiFlipLastPid);
+          f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
     IOLog("[fuxi-data t=%us] persist st=%u hdr=%u wb=%u lba=%llu pages=%llu wr=%llu sync=%llu err=%llu | union=%d/%d ls=%d gestalt=%d | staged st=%d dirs=%d files=%d mib=%d fail=%d err=%d\n",
           sec, native_data_persist_state, native_data_persist_header, native_data_write_back,
           (unsigned long long)native_data_persist_first_lba, (unsigned long long)native_data_persist_pages,
@@ -768,10 +737,17 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                native_wifi_mhi[6], native_wifi_mhi[7], native_wifi_mhi[8]);
         fuxiRoundPulse(round, sec, "wifi");
         const volatile uint32_t *d = native_legacy_direct;
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | hap=%d(%d/%d)\n",
+        // fuxi(163): prepare-call census rides this fixed 30 s line (hot-path print
+        // discipline, patch-lessons): pc=calls pr=last-reason pa=last-call-attempts
+        // pf=failures pu=total-wait-us. Reason codes: 0=attempt-0 pass (stub-true),
+        // 1=interrupt-context bail, 2=interrupts-disabled bail.
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u pa=%u pf=%u pu=%uus | hap=%d(%d/%d)\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
+               native_legacy_prepare_calls, native_legacy_prepare_reason,
+               native_legacy_prepare_attempts, native_legacy_prepare_failures,
+               (unsigned)native_legacy_prepare_wait_us,
                (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
         fuxiRoundPulse(round, sec, "io");
         {
