@@ -643,10 +643,20 @@ void probeOne(const Sensor &s, uintptr_t gcc, uintptr_t camcc) {
         // byte-identical sequence. Re-run the same off/wait/on cycle up to 3 times
         // with an escalating settle gap before the wait. Boot-only thread (probeThread
         // sleeps 30 s then walks sensors once), so IOSleep is safe by construction.
+        // knife-179 (T161 C3: gdsc 0 after gtry=3, first exercised loss): the
+        // 178 ladder toggled GDSCR OFF (gdscFound & ~1) and then waited for
+        // status ON without ever re-asserting the SW enable bit it had just
+        // cleared (teardown below knows to write | 1u). The coin was whether
+        // our own OFF write collapsed the domain inside the read window.
+        // Correct ladder per try: OFF -> settle -> ON (bit0 re-assert) -> wait.
+        // Failure-only per-try witnesses (ctrl+status) for the deep case.
         for (; gdscTry < 3 && !gdsc; ++gdscTry) {
             wr32(camcc, kTitanGdscr, gdscFound & ~1u);
-            if (gdscTry) IOSleep(20u * gdscTry);   // 20 ms, then 40 ms off-gap
+            IOSleep(10u * (gdscTry + 1u));                    // 10/20/30 ms off-gap
+            wr32(camcc, kTitanGdscr, gdscFound | 1u);         // re-assert SW enable before waiting
             gdsc = waitBits(camcc, kTitanGdscr + 4, 1u << 16, 1u << 16, 100000);
+            if (!gdsc) IOLog("[fuxi-cam] %s gdsc try%u ctrl=%x st=%x\n",
+                             s.name, gdscTry + 1u, rd32(camcc, kTitanGdscr), rd32(camcc, kTitanGdscr + 4));
             if (gdsc) wr32(camcc, kTitanGdscr, rd32(camcc, kTitanGdscr) | (1u << 11));
         }
     }
