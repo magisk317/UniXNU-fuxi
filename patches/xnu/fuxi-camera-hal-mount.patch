@@ -47,7 +47,7 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
 +				    "/System/Library/MediaCapture/ISP.mediacapture",
 +				    &native_camera_hal_stage, &native_camera_hal_status);
 +			}
-+			printf("camera: hal mount stage %d status %d (mc_dir=%d)\n",
++			printf("[fuxi-camera-mount] hal mount stage %d status %d (mc_dir=%d)\n",
 +			    native_camera_hal_stage, native_camera_hal_status, mc_exists);
 +			static const char cam_v57_source[] = "/private/var/ngpu/camera-v57",
 +			    cam_v57_point[] = "/System/Library/PrivateFrameworks/CMCapture.framework/V57";
@@ -56,7 +56,7 @@ Mount /System/Library/MediaCapture/ISP.mediacapture and sanitized V57 CMCapture 
 +			    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/CameraSetup.plist",
 +			    "/System/Library/PrivateFrameworks/CMCapture.framework/V57/AVCaptureSession.plist",
 +			    &native_camera_v57_stage, &native_camera_v57_status);
-+			printf("camera: v57 plist mount stage %d status %d\n",
++			printf("[fuxi-camera-mount] v57 plist mount stage %d status %d\n",
 +			    native_camera_v57_stage, native_camera_v57_status);
 +		}
 +	}

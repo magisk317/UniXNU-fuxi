@@ -3,7 +3,7 @@
 @@ -8721,6 +8721,22 @@
  		audio_status = audio_error;
  	}
- 	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);
+ 	printf("[fuxi-audio-mount] plug-in mount stage %d status %d\n", audio_stage, audio_status);
 +	/* fuxi bluetooth (matching UniXNU-sheng sheng-bluetooth-runtime.patch): mount BlueTool,
 +	 * patched bluetoothd, and QcaBTType0.dylib over /usr/sbin and /usr/lib so stock launchd
 +	 * jobs and dyld lookup remain unchanged. */
