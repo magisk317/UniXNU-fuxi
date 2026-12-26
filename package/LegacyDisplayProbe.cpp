@@ -206,6 +206,13 @@ volatile uint32_t native_legacy_gpu_fallbacks, native_legacy_gpu_last_status;
 volatile uint32_t native_legacy_prepare_calls, native_legacy_prepare_reason, native_legacy_prepare_attempts;
 volatile uint32_t native_legacy_prepare_failures, native_legacy_prepare_retried, native_legacy_prepare_max_attempts;
 volatile uint64_t native_legacy_prepare_wait_us;
+// fuxi(177) livelock-suppression gate witnesses: sleeps taken and total ms parked by
+// the prepare-gate in native_legacy_prepare_scanout; gap_us is the inter-entry spacing
+// observed on the last call, backoff_ms the current escalating hold (0 = healthy pace).
+// Constant-init file scope on purpose: no __cxa_guard at prelink stage. Census tail th=/thu=/gap=.
+volatile uint32_t native_legacy_prepare_gate_sleeps, native_legacy_prepare_gate_ms;
+volatile uint32_t native_legacy_prepare_gate_gap_us, native_legacy_prepare_gate_backoff_ms;
+volatile uint64_t native_legacy_prepare_gate_last_us;
 
 static uint64_t probeNowUs(void) {
     uint64_t ns = 0;
@@ -219,6 +226,31 @@ bool native_legacy_prepare_scanout(void) {
     native_legacy_prepare_attempts = 0;
     if (ml_at_interrupt_context()) { native_legacy_prepare_reason = 1; return false; }
     if (!ml_get_interrupts_enabled()) { native_legacy_prepare_reason = 2; return false; }
+    // fuxi(177) livelock-suppression gate. L-rounds hammer this entry every ~0.26 ms
+    // (the caller retry loop dies at the instant-fail fence wait between prepare and
+    // the single CTL_FLUSH; census154-156: pc slope ~117k/beat, att=1, pu=0, fwc=1).
+    // Park INSIDE the wrapper when entry spacing falls below 2 ms so the synchronous
+    // caller pays wall time; backoff escalates 2/4/8/16 ms capped, reset at >=50 ms
+    // spacing. Healthy 60 Hz swap pacing (16 ms) sits above the gate => zero sleeps
+    // in W/F/N shapes. Placed after BOTH interrupt guards => IOSleep-safe by
+    // construction. pc keeps counting: slope collapse is the suppression witness.
+    {
+        const uint64_t gateNow = probeNowUs();
+        const uint64_t gateGap = gateNow - native_legacy_prepare_gate_last_us;
+        native_legacy_prepare_gate_last_us = gateNow;
+        native_legacy_prepare_gate_gap_us =
+            gateGap > 0xffffffffu ? 0xffffffffu : (uint32_t)gateGap;
+        if (gateGap < 2000) {
+            uint32_t hold = native_legacy_prepare_gate_backoff_ms;
+            hold = hold ? (hold < 16 ? hold * 2 : 16) : 2;
+            native_legacy_prepare_gate_backoff_ms = hold;
+            native_legacy_prepare_gate_sleeps = native_legacy_prepare_gate_sleeps + 1;
+            native_legacy_prepare_gate_ms = native_legacy_prepare_gate_ms + hold;
+            IOSleep(hold);
+        } else if (gateGap >= 50000) {
+            native_legacy_prepare_gate_backoff_ms = 0;
+        }
+    }
     const uint64_t began = probeNowUs();
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         native_legacy_prepare_attempts = attempt + 1;
@@ -870,7 +902,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
         // 1=interrupt-context bail, 2=interrupts-disabled bail.
 // fuxi(171) witness tail fw/fwc/fbr/ftar/fpar: glue writes slots 16..20 at every
 // CTL_FLUSH write (last value, count, immediate 0x18/0x14/0x12c readbacks).
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x tick=%llu\n",
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x tick=%llu th=%u thu=%u gap=%u\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
@@ -880,7 +912,9 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8],
                native_dpu_direct_info[16], native_dpu_direct_info[17], native_dpu_direct_info[18],
                native_dpu_direct_info[19], native_dpu_direct_info[20],
-               (unsigned long long)(probeNowUs() / 1000u));
+               (unsigned long long)(probeNowUs() / 1000u),
+                native_legacy_prepare_gate_sleeps, native_legacy_prepare_gate_ms,
+                native_legacy_prepare_gate_gap_us);
         // fuxi(173) G6: latch the sticky ack witness from the flush-witness
         // counters just reported (slots 16/18/20 = fw/fbr/fpar; values already
         // in hand above; one store per beat, zero new sources).
