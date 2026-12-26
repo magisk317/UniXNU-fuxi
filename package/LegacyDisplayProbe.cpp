@@ -619,8 +619,13 @@ void native_legacy_display_probe(void) {
 // SSPP discover loop +0x00/+0x14/+0x30, +0x38 opMode write, CTL ring +0x14/+0xf4/+0x12c/+0x18/+0x1c,
 // INTF 0x35000 +0x00/+0x284/+0x2b4 + 0x36000 +0x00) = fixer census table k63 §1 (PP world absent k62).
 // t144 correction on record: native_dpu_direct_info is an INIT SNAPSHOT, zero hardware liveness (E-16
-// family) — this census re-reads the real registers per diag beat. 0x34800/0x37000 are EXPLORATORY raw
-// prints (k63 third-instance clause, no bit semantics asserted). 0xdeadbeef = that page failed to map.
+// family) — this census re-reads the real registers per diag beat. 0xdeadbeef = that page failed to map.
+// fuxi(169) RETIRED (t147 carrier): the exploratory prints (0x34800/0x37000), the CTL2/CTL3 rows and the
+// INTF rows are REMOVED per fixer k66 §2 runtime whitelist — zero runtime-tense presence proof for those
+// blocks, and t146 paid probe-self-crash #3 for exactly one of them (first runtime read of CTL2 top
+// 0x17014 -> NoC completion timeout -> SError -> EDL crashdump; owner-visible panel "Reset Type:
+// NOC_ERROR"). Census is now the five whitelist lines only; the top-frozen criterion (k66 §5) reads the
+// surviving c15000 line, zero new code.
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 // fuxi(168): BASE CORRECTION (t145 died on beat 2 reading the wrong physical window — panic
 // "Unhandled implementation specific error", owner screen capture). The ONLY tree-evidenced MDP window is
@@ -687,15 +692,6 @@ static void fuxiDpuTopLog(unsigned sec) {
           fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
           fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
           fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu));
-    IOLog("[fuxi-dputop t=%us] c17000 top=%x f4=%x pa=%x fl=%x st=%x c18000 top=%x f4=%x pa=%x fl=%x st=%x\n",
-          sec,
-          fuxiMdpVal(0x17014u), fuxiMdpVal(0x170f4u), fuxiMdpVal(0x1712cu), fuxiMdpVal(0x17018u), fuxiMdpVal(0x1701cu),
-          fuxiMdpVal(0x18014u), fuxiMdpVal(0x180f4u), fuxiMdpVal(0x1812cu), fuxiMdpVal(0x18018u), fuxiMdpVal(0x1801cu));
-    // INTF raw values (bit-naming is glue-comment grade only, k63 clause); 34800/37000 exploratory.
-    IOLog("[fuxi-dputop t=%us] intf35000 t=%x tear=%x ar=%x intf36000 t=%x x34800=%x x37000=%x\n",
-          sec,
-          fuxiMdpVal(0x35000u), fuxiMdpVal(0x35284u), fuxiMdpVal(0x352b4u),
-          fuxiMdpVal(0x36000u), fuxiMdpVal(0x34800u), fuxiMdpVal(0x37000u));
 }
 
 static void fuxiDpuDiagLog(unsigned sec) {
