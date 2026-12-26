@@ -478,10 +478,12 @@ def adapt_fuxi_legacy_display(source):
             '        }',
         ),
         (
-            '        const uint32_t flush=mdp[kCtlFlush/4];\n'
-            '        bool pending=(flush&0x3)!=0;',
-            '        const uint32_t flush=mdp[directCtlFlush/4];\n'
-            '        bool pending=(flush&directFlushMask)!=0;',
+            '        const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;',
+            '        const uint32_t flush=mdp?mdp[directCtlFlush/4]:0u;'
+        ),
+        (
+            '                pending=(flush&0x3)!=0;',
+            '                pending=(flush&directFlushMask)!=0;'
         ),
         (
             '        uint32_t bootIova=kBootIova;\n'
@@ -601,38 +603,8 @@ def adapt_fuxi_legacy_display(source):
             '        }',
         ),
         (
-            '        if(!surface) {\n'
-            '            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.\n'
-            '            PE_Video blank={};\n'
-            '            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n'
-            '            uint64_t blankLength=(uint64_t)bw*bh*4;\n'
-            '            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||\n'
-            '               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '            }\n'
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            directToBoot();\n'
-            '            noteScanTaken(request,&scanBlank);\n'
-            '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
-            '        if(!surface) {\n'
-            '            // Validated blank swap (all layers disabled over black): solid-fill the actual physical GOP.\n'
-            '            PE_Video blank={};\n'
-            '            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n'
-            '               !blank.v_width || !blank.v_height || blank.v_depth!=32 || blank.v_rotate ||\n'
-            '               !native_legacy_surface_bounds((uint32_t)blank.v_width,(uint32_t)blank.v_height,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n'
-            '                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n'
-            '            }\n'
-            '            const uint32_t bw=(uint32_t)blank.v_width,bh=(uint32_t)blank.v_height;\n'
-            '            const uint64_t blankLength=(uint64_t)bw*bh*4;\n'
-            '            if(snapshotPin.deferFallbackKickIfActive())return;\n'
-            '            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}\n'
-            '            directToBoot();\n'
-            '            noteScanTaken(request,&scanBlank);\n'
-            '            if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),\n'
-            '                bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {',
+            '        if(!surface) {\n            // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.\n            PE_Video blank={};\n            uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);\n            uint64_t blankLength=(uint64_t)bw*bh*4;\n            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n               blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||\n               !native_legacy_surface_bounds(bw,bh,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n            }\n            if(snapshotPin.deferFallbackKickIfActive())return;\n            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}',
+            '        if(!surface) {\n            // Validated blank swap (all layers disabled over black): solid-fill the actual physical GOP.\n            PE_Video blank={};\n            if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||\n               !blank.v_width || !blank.v_height || blank.v_depth!=32 || blank.v_rotate ||\n               !native_legacy_surface_bounds((uint32_t)blank.v_width,(uint32_t)blank.v_height,blank.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {\n                native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;\n            }\n            const uint32_t bw=(uint32_t)blank.v_width,bh=(uint32_t)blank.v_height;\n            const uint64_t blankLength=(uint64_t)bw*bh*4;\n            if(snapshotPin.deferFallbackKickIfActive())return;\n            if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}'
         ),
         (
             '        if(!memory || !memory->metaCast("IOMemoryDescriptor") ||\n'
