@@ -272,6 +272,16 @@ lba_bytes = 4096
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
 kernel-ctrr-to-be-enabled = 0
+"embedded-panic-log-size" = 0x800000 # fuxi(171) K-P1: panic text bytes stored; capped by [adt.pram] reg[1] below
+
+[adt.pram.bytes]
+# fuxi(171) K-P1 t149: root child pram for pexpert SecureDTLookupEntry(0, "pram").
+# reg = two LE u64 cells: PA 0xa4000000 size 0x800000 - gap between the adspslpi
+# tail (0xa3080000) and dump_display (0xa4a80000); outside the kernel window (high
+# row 0x8c0004000+) and the framebuffer (0xb8000000); zero hits against the t146
+# Sahara dload table (fixer second-layer audit). Not deducted from XNU free memory:
+# buffer coherency stays unproven until the first real panic.
+reg = "000000a4000000000000800000000000"
 
 [adt.defaults.u32]
 # No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
