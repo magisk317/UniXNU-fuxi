@@ -634,11 +634,21 @@ void probeOne(const Sensor &s, uintptr_t gcc, uintptr_t camcc) {
     const bool clk = railsOk && branchOn(gcc, kGccCamAhb) && branchOn(gcc, kGccCamXo) && branchOn(camcc, kGdscClk);
     bool gdsc = false, mclk = false;
     uint32_t gdscFound = 0;
+    unsigned gdscTry = 0;
     if (clk) {
         gdscFound = rd32(camcc, kTitanGdscr);
-        wr32(camcc, kTitanGdscr, gdscFound & ~1u);
-        gdsc = waitBits(camcc, kTitanGdscr + 4, 1u << 16, 1u << 16, 100000);
-        if (gdsc) wr32(camcc, kTitanGdscr, rd32(camcc, kTitanGdscr) | (1u << 11));
+        // knife-178 (T154-157 matrix N2): the titan GDSC handshake completed inside
+        // the single 100 ms wait in only 1 of 4 boot rounds (t156); the other three
+        // fell the whole tele chain (gdsc 0 => mclk/idle/ack/id all 0) on the same
+        // byte-identical sequence. Re-run the same off/wait/on cycle up to 3 times
+        // with an escalating settle gap before the wait. Boot-only thread (probeThread
+        // sleeps 30 s then walks sensors once), so IOSleep is safe by construction.
+        for (; gdscTry < 3 && !gdsc; ++gdscTry) {
+            wr32(camcc, kTitanGdscr, gdscFound & ~1u);
+            if (gdscTry) IOSleep(20u * gdscTry);   // 20 ms, then 40 ms off-gap
+            gdsc = waitBits(camcc, kTitanGdscr + 4, 1u << 16, 1u << 16, 100000);
+            if (gdsc) wr32(camcc, kTitanGdscr, rd32(camcc, kTitanGdscr) | (1u << 11));
+        }
     }
     const uint32_t cfg = gdsc ? rd32(camcc, s.mclkRcg + 4) : 0;
     if (gdsc) {
@@ -664,6 +674,17 @@ void probeOne(const Sensor &s, uintptr_t gcc, uintptr_t camcc) {
         IOSleep(5);
         hit = ack(b, s.slave);
     }
+    // knife-178: power+clocks up, bus idle, yet the documented slave stays silent —
+    // pulse its reset line and re-ack twice with growing settle (same winner/loser
+    // lottery face the quad census showed behind a healthy gdsc too).
+    unsigned ackTry = 1;
+    for (; busIdle && !hit && ackTry < 3; ++ackTry) {
+        pinOut(s.reset, false);
+        IOSleep(2 * ackTry);
+        pinOut(s.reset, true);
+        IOSleep(20 * ackTry);
+        hit = ack(b, s.slave);
+    }
     uint8_t id[3] = {0, 0, 0};
     const bool idOk = hit && read16(b, s.slave, s.idReg, id, s.idBytes);
     char acks[48] = "";
@@ -672,9 +693,9 @@ void probeOne(const Sensor &s, uintptr_t gcc, uintptr_t camcc) {
         for (unsigned a = 0x08; a <= 0x77 && at + 6 < sizeof acks; ++a)
             if ((a < 0x50 || a > 0x5f) && ack(b, (uint8_t)a)) at += (unsigned)snprintf(acks + at, sizeof acks - at, " %02x", a);
     }
-    IOLog("[fuxi-cam] %s rails %d%d%d%d%d%d clk %d gdsc %d(%x) mclk %d idle %d aon %d slave %02x ack %d id %d=%02x%02x%02x stuck %u%s%s\n",
+    IOLog("[fuxi-cam] %s rails %d%d%d%d%d%d clk %d gdsc %d(%x) mclk %d idle %d aon %d slave %02x ack %d id %d=%02x%02x%02x stuck %u gtry=%u atry=%u%s%s\n",
           s.name, rc[0], rc[1], rc[2], rc[3], rc[4], rc[5], clk, gdsc, gdscFound, mclk, busIdle, aonWoken, s.slave, hit, idOk,
-          id[0], id[1], id[2], b.stuck, acks[0] ? " acks" : "", acks);
+          id[0], id[1], id[2], b.stuck, gdscTry, ackTry, acks[0] ? " acks" : "", acks);
     if (idOk && s.slave == 0x36) testOv13b10Stream(b, gcc, camcc);
     // Power down in reverse; the titan GDSC goes back to how it was found.
     pinOut(s.reset, false);
