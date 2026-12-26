@@ -622,15 +622,22 @@ void native_legacy_display_probe(void) {
 // family) — this census re-reads the real registers per diag beat. 0x34800/0x37000 are EXPLORATORY raw
 // prints (k63 third-instance clause, no bit semantics asserted). 0xdeadbeef = that page failed to map.
 extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+// fuxi(168): BASE CORRECTION (t145 died on beat 2 reading the wrong physical window — panic
+// "Unhandled implementation specific error", owner screen capture). The ONLY tree-evidenced MDP window is
+// the glue own IODeviceMemory::withRange(0xae01000, 0x8f000) (scripts/build-fuxi-legacy-display-27.py
+// L273/299). knife-167 mapped 0x90000000+ — the VALUE of register mdp[0] (MDP version, echoed in the
+// [fuxi-dpu] "mdp=" field) mistaken for a base address (register-value-as-base, k63 base clause was
+// unevidenced). Every page below now sits inside the glue proven window = zero new physical surface.
+static constexpr uint32_t kFuxiMdpPhysBase = 0xae01000u;  // window [0xae01000, 0xae90000) per glue
 static volatile uint32_t *gFuxiMdpPages[64];
 static bool gFuxiMdpFailed[64];
 static bool fuxiMdpRd(unsigned off, uint32_t &out) {
     const unsigned idx = off >> 12;
-    if (idx >= 64u) return false;
+    if (idx >= 64u || kFuxiMdpPhysBase + (vm_offset_t(idx) << 12) + 0x1000 > 0xae90000u) return false;
     volatile uint32_t *pg = gFuxiMdpPages[idx];
     if (!pg) {
         if (gFuxiMdpFailed[idx]) return false;
-        const vm_offset_t va = ml_io_map_unmappable(0x90000000u + (vm_offset_t(idx) << 12), 0x1000,
+        const vm_offset_t va = ml_io_map_unmappable(kFuxiMdpPhysBase + (vm_offset_t(idx) << 12), 0x1000,
                                                     0x7 /* VM_WIMG_IO */);
         if (!va) { gFuxiMdpFailed[idx] = true; return false; }
         pg = gFuxiMdpPages[idx] = reinterpret_cast<volatile uint32_t *>(va);
@@ -643,6 +650,19 @@ static uint32_t fuxiMdpVal(unsigned off) {
     return fuxiMdpRd(off, v) ? v : 0xdeadbeefu;
 }
 static void fuxiDpuTopLog(unsigned sec) {
+    // fuxi(168) sanity gate: run the census only after MDP version (glue mdp[0], value echoed in the
+    // [fuxi-dpu] snapshot line as mdp=0x90000000) proves we are pointed at the real register file. Any
+    // other value or a failed map disables this census for the whole boot — a wrong base must never
+    // read twice (t145: beat 1 returned all-zero, beat 2 re-read faulted the kernel).
+    static bool sCensusDisabled = false;
+    if (sCensusDisabled) return;
+    uint32_t fuxiMdpVer = 0;
+    if (!fuxiMdpRd(0x0u, fuxiMdpVer) || fuxiMdpVer != 0x90000000u) {
+        sCensusDisabled = true;
+        IOLog("[fuxi-dputop t=%us] SANITY-FAIL mdp ver=0x%x want=0x90000000 census disabled for run\n", sec,
+              fuxiMdpVer);
+        return;
+    }
     // kAllPipes[10] full sweep (fixer k63 §1): "the pipe the driver writes" vs "the pipe ABL scans"
     // is only separable with all ten per beat. Fields per SSPP: srcSize+0x00 src0+0x14 opMode+0x38 fmt+0x30.
     IOLog("[fuxi-dputop t=%us] mdp=%x p4000 sz=%x src=%x op=%x fmt=%x p6000 sz=%x src=%x op=%x fmt=%x\n",
