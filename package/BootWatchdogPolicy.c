@@ -10,6 +10,16 @@
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
 
+// knife-165 (B1 import, owner-approved 2026-12-27): Gunyah hwdt round knobs. All-zero = code
+// absent at compile time (kernel byte-identity preserved). Tagged armed rounds flip SECS_BAKE
+// to the bite seconds (e.g. 20); boot-args stay frozen in every bake (PE_parse stays optional).
+#define FUXI_HWDT_SECS_BAKE 0
+#define FUXI_HWDT_STALL_BAKE 0
+#define FUXI_HWDT_BOX 0
+#if FUXI_HWDT_SECS_BAKE
+static void fuxi_hwdt_start(void);
+#endif
+
 static const char policy_head[] =
  "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
  "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -64,6 +74,9 @@ static int append_job_state(const char **cursor, int disabled) {
 static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+ #if FUXI_HWDT_SECS_BAKE
+ 	fuxi_hwdt_start();  // knife-165 hook: once-only; bakes gate everything downstream
+ #endif
  proc_t p = process;
  int enabled = 1, error = 0, fd = -1;
  int32_t result = 0;
@@ -160,3 +173,6 @@ done:
  printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d)\n", error, enabled, lite);
  return error;
 }
+#if FUXI_HWDT_SECS_BAKE
+#include "FuxiHwdt.inc.c"  // knife-165 (mirrors Kerfand tail-include wiring)
+#endif
