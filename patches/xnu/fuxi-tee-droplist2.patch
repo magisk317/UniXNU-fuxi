@@ -8,8 +8,10 @@ kernel lever (the MobileAsset changing-roster adjudication and the camera CLOSED
 cases). This extends the table. A rule still drops only lines starting "FXLOG <ts> <name>[pid]" that
 carry no veto substring, so crash, service-death and signal phrasing can never be filtered, and kernel
 printfs (every [fuxi-*] instrument, the gnss ladder, the storage tripwires, the TEE census itself) never
-reach kmoutput at all. locationd is added together with a new veto "adapter-details", the battery
-telemetry instrument line shape. Requires fuxi-tee-filter.patch.
+reach kmoutput at all. locationd is added together with vetoes matching the battery line stream shape
+(msg=adapter details space form + adapterDescription companion key) and, per
+ROUND-21 attribution, fuxi-metal-refuse (boot-constant GPU refusal tripwire,
+owner cameracaptured, a droplist2 collateral). Requires fuxi-tee-filter.patch.
 
 --- a/bsd/dev/arm/km.c
 +++ b/bsd/dev/arm/km.c
@@ -42,9 +44,14 @@ telemetry instrument line shape. Requires fuxi-tee-filter.patch.
  };
  
  /* substring veto: ANY hit anywhere in the line forbids dropping it.
-@@ -96,3 +96,5 @@
+@@ -96,3 +96,10 @@
  	"exited with abnormal", "termination reason", "exiting with signal",
  	"SIGKILL", "SIGSEGV", "SIGABRT", "watchdog",
-+	/* fuxi(LH2): battery telemetry rides locationd "adapter-details" lines */
-+	"adapter-details",
++	/* fuxi(LH3): ROUND-21 veto-defect repair. The LH2 hyphen literal could
++	 * never match the stream shape (msg=adapter details space form, or the
++	 * adapterDescription key), so locationd battery telemetry was dropped
++	 * unopposed. Space form + companion key. metal-refuse (the camera-path
++	 * GPU refusal tripwire, 1x boot-constant in every baseline, owner
++	 * cameracaptured) is protected from this same table likewise. */
++	"adapter details", "adapterDescription", "fuxi-metal-refuse",
  };
