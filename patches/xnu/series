@@ -27,3 +27,6 @@ fuxi-camera-hal-mount.patch
 fuxi-bindfs-vol-uuid.patch
 fuxi-union-root-fsid.patch
 fuxi-adhoc-appbundles.patch
+fuxi-console-8bit.patch
+fuxi-corpse-quota.patch
+fuxi-tee-filter.patch
