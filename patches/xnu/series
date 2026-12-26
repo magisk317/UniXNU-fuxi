@@ -31,3 +31,4 @@ fuxi-console-8bit.patch
 fuxi-corpse-quota.patch
 fuxi-tee-filter.patch
 fuxi-tee-droplist2.patch
+fuxi-union-readdir-report-retire.patch
