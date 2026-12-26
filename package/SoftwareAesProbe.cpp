@@ -20,7 +20,7 @@ namespace {
 void fail(int step)
 {
     sheng_software_aes_state = -step;
-    printf("fuxi-aes: SoftwareAES not started (%d)\n", -step);
+    printf("[fuxi-aes] SoftwareAES not started (%d)\n", -step);
     IOLog("SoftwareAES: not started (%d)\n", -step);
     thread_terminate(current_thread());
 }
@@ -43,7 +43,7 @@ void worker(void *, wait_result_t)
     if (!aes->start(parent)) { aes->detach(parent); aes->release(); fail(6); }
     aes->release();
     sheng_software_aes_state = 1;
-    printf("fuxi-aes: IOAESAccelerator registered\n");
+    printf("[fuxi-aes] IOAESAccelerator registered\n");
     IOLog("SoftwareAES: IOAESAccelerator registered\n");
     thread_terminate(current_thread());
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fuxi (Xiaomi 13), from UniXNU-sheng package/AudioProbe.cpp (https://unixnu.com/zh/porting/power section 3), 2026-11-13. The DSP,
 // LPASS, secondary MI2S (gpio121-124), SMMU streams and microphone path are the SoC's and unchanged. fuxi's own: two CS35L41
-// (FuxiCs35l41.h) on QUP2 SE0 only (gpio0/1; T 0x42 slot 0, B 0x40 slot 1), reset lines gpio182 and gpio183, and "fuxi audio:" log rows.
+// (FuxiCs35l41.h) on QUP2 SE0 only (gpio0/1; T 0x42 slot 0, B 0x40 slot 1), reset lines gpio182 and gpio183, and "[fuxi-audio]" log rows.
 // Speaker playback on the sheng board (boot argument sheng-audio, bits: 1 serve, 2 play a test tone first, 4 bring up the microphone
 // path, 8 press the power button once at 150 s for the lock sound; needs sheng-adsp=2). One kernel thread brings the path up in order:
 //   1  pass-through stream mapping in the apps SMMU for the DSP's audio streams, and the DSP's period buffers
@@ -284,7 +284,7 @@ void recoverBus(unsigned b) {
     if (!ok) {wr32(se, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT); ok = waitBit(GENI_M_CMD_ABORT);}
     wr32(se, GENI_M_IRQ_CLEAR, 0xffffffffu);
     gAudio.bus[b].phase = GeniIdle;
-    if (native_audio_stats[13] <= 12) IOLog("fuxi audio i2c: bus %u recovered (%s), M_IRQ was %#x now %#x\n", b, ok ? "acknowledged" : "no answer",
+    if (native_audio_stats[13] <= 12) IOLog("[fuxi-audio-i2c] bus %u recovered (%s), M_IRQ was %#x now %#x\n", b, ok ? "acknowledged" : "no answer",
                                             before, rd32(se, GENI_M_IRQ_STATUS));
 }
 
@@ -302,7 +302,7 @@ bool transfer(unsigned b, uint8_t address, const Cs35Action &act, uint32_t *valu
             if (r == GeniFailed) {
                 native_audio_stats[13] = native_audio_stats[13] + 1;
                 if (native_audio_stats[13] <= 12)   // fuxi probe: why the engine gave up
-                    IOLog("fuxi audio i2c: addr %#x len %u read %u failed: error %u M_IRQ %#x phase %u done %u failed %u\n", address,
+                    IOLog("[fuxi-audio-i2c] addr %#x len %u read %u failed: error %u M_IRQ %#x phase %u done %u failed %u\n", address,
                           act.length, act.read_length, g.error, g.error_status, g.phase, g.done, g.failed);
                 recoverBus(b);
                 return false;
@@ -315,7 +315,7 @@ bool transfer(unsigned b, uint8_t address, const Cs35Action &act, uint32_t *valu
     }
     native_audio_stats[13] = native_audio_stats[13] + 1;
     if (native_audio_stats[13] <= 12)
-        IOLog("fuxi audio i2c: addr %#x len %u read %u timed out: error %u M_IRQ %#x\n", address, act.length, act.read_length, g.error, g.error_status);
+        IOLog("[fuxi-audio-i2c] addr %#x len %u read %u timed out: error %u M_IRQ %#x\n", address, act.length, act.read_length, g.error, g.error_status);
     recoverBus(b);
     return false;
 }
@@ -380,7 +380,7 @@ bool setupBuffer() {
         const uint64_t addonPa = fuxiAddonPa(), addonEnd = addonPa + fuxiAddonBytes();
         const bool inKernel = pa < gPhysBase + gPhysSize && gPhysBase < pa + kBufferBytes;
         const bool inAddon = addonPa && pa < addonEnd && addonPa < pa + kBufferBytes;
-        IOLog("fuxi audio: period buffer %#llx: kernel window %#llx+%#llx%s, addon %#llx..%#llx%s\n", pa, (unsigned long long)gPhysBase,
+        IOLog("[fuxi-audio] period buffer %#llx: kernel window %#llx+%#llx%s, addon %#llx..%#llx%s\n", pa, (unsigned long long)gPhysBase,
               (unsigned long long)gPhysSize, inKernel ? " OVERLAPS" : "", addonPa, addonEnd, inAddon ? " OVERLAPS" : "");
         if (inKernel || inAddon) return false;
     }
@@ -402,7 +402,7 @@ bool setupPins() {
         static const unsigned look[] = {0, 1, 182, 183, 98, 99};
         for (unsigned g : look) {
             Region r;
-            if (mapRegion(kTlmm + tb_tlmm_ctl(g), 0x1000, r)) IOLog("fuxi audio pins: gpio%u ctl %#x io %#x (before)\n", g, rd32(r.va, 0), rd32(r.va, 4));
+            if (mapRegion(kTlmm + tb_tlmm_ctl(g), 0x1000, r)) IOLog("[fuxi-audio-pins] gpio%u ctl %#x io %#x (before)\n", g, rd32(r.va, 0), rd32(r.va, 4));
         }
     }
     for (unsigned g : kI2sPins) {uintptr_t p = pin(g); if (!p) return false; wr32(p, 0, 1u << 2 | 3u << 6);}
@@ -419,9 +419,9 @@ bool setupPins() {
     IOSleep(2);
     for (uintptr_t r : reset) wr32(r, 4, 1u << 1);   // release
     IOSleep(3);
-    for (unsigned i = 0; i < 2; ++i) IOLog("fuxi audio pins: reset gpio%u ctl %#x io %#x (released)\n", kResetPins[i], rd32(reset[i], 0), rd32(reset[i], 4));
+    for (unsigned i = 0; i < 2; ++i) IOLog("[fuxi-audio-pins] reset gpio%u ctl %#x io %#x (released)\n", kResetPins[i], rd32(reset[i], 0), rd32(reset[i], 4));
     for (unsigned i = 0; i < gAudio.pinCount; ++i) if (i >= 4 && i < 6)
-        IOLog("fuxi audio pins: i2c gpio%u ctl %#x io %#x (set)\n", kI2cPins[i - 4], rd32(gAudio.pins[i].va, 0), rd32(gAudio.pins[i].va, 4));
+        IOLog("[fuxi-audio-pins] i2c gpio%u ctl %#x io %#x (set)\n", kI2cPins[i - 4], rd32(gAudio.pins[i].va, 0), rd32(gAudio.pins[i].va, 4));
     return true;
 }
 
@@ -1246,11 +1246,11 @@ void rpcReceive(void *ctx, const uint8_t *data, uint32_t length) {
         memcpy(&r, data, sizeof r);
         if (r.ctx == 0x3a3) {
             __atomic_store_n(&gRpcRet, r.ret, __ATOMIC_RELEASE);
-            IOLog("fuxi audio rpc: rx len %u ctx %#llx ret %#x flags %#x\n",
+            IOLog("[fuxi-audio-rpc] rx len %u ctx %#llx ret %#x flags %#x\n",
                   length, (unsigned long long)r.ctx, (unsigned)r.ret, r.flags);
         }
     } else {
-        IOLog("fuxi audio rpc: rx len %u\n", length);
+        IOLog("[fuxi-audio-rpc] rx len %u\n", length);
     }
 }
 void startAudioPd() {
@@ -1260,10 +1260,10 @@ void startAudioPd() {
         ch = sheng_adsp_channel("fastrpcglink-apps-dsp", 2048, 24, 0, &client, nullptr);
         if (!ch) IOSleep(100);
     }
-    if (!ch) {IOLog("fuxi audio rpc: no fastrpc channel\n"); return;}
+    if (!ch) {IOLog("[fuxi-audio-rpc] no fastrpc channel\n"); return;}
     for (int i = 0; i < 900 && !__atomic_load_n(&gRpcUp, __ATOMIC_ACQUIRE); ++i) IOSleep(100);
     const int32_t up = __atomic_load_n(&gRpcUp, __ATOMIC_ACQUIRE);
-    IOLog("fuxi audio rpc: channel up %d\n", (int)up);
+    IOLog("[fuxi-audio-rpc] channel up %d\n", (int)up);
     if (!up) return;
     unsigned mask = 0;
     {
@@ -1278,7 +1278,7 @@ void startAudioPd() {
     IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
     if (!map) {
         if (md) md->release();
-        IOLog("fuxi audio rpc: no map\n");
+        IOLog("[fuxi-audio-rpc] no map\n");
         return;
     }
     volatile uint64_t *w = reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress());
@@ -1296,7 +1296,7 @@ void startAudioPd() {
     RpcMsg msg = {pid, pid, 0x3a3, 1, (8u << 24) | (3u << 16), base, 4096};
     const int rc = sheng_adsp_send(ch, &msg, sizeof msg);
     for (int i = 0; i < 30 && __atomic_load_n(&gRpcRet, __ATOMIC_ACQUIRE) == 0x7fffffff; ++i) IOSleep(100);
-    IOLog("fuxi audio rpc: create audiopd smmu %#x send %d rx %d ret %#x\n",
+    IOLog("[fuxi-audio-rpc] create audiopd smmu %#x send %d rx %d ret %#x\n",
           mask, rc, (int)__atomic_load_n(&gRpcRx, __ATOMIC_ACQUIRE),
           (unsigned)__atomic_load_n(&gRpcRet, __ATOMIC_ACQUIRE));
     // Hand the shared FastRPC GLINK channel to FuxiSensorsRpc only after audiopd creation completes.
@@ -1325,7 +1325,7 @@ void audioThread(void *, wait_result_t) {
                 act.length = 4; act.read_length = 4;   // register 0 (DEVID), 32-bit big endian
                 uint32_t v = 0;
                 const bool ok = transfer(1, a, act, &v);
-                IOLog("fuxi audio scan: round %u addr %#x %s devid %#x\n", round, a, ok ? "ACK" : "no answer", v);
+                IOLog("[fuxi-audio-scan] round %u addr %#x %s devid %#x\n", round, a, ok ? "ACK" : "no answer", v);
             }
         }
     }
@@ -1438,31 +1438,31 @@ void halDiagRows() {
     const uint32_t outHoles = gAudio.ctl ? gAudio.ctl->out_holes : 0u;
     char line[256];
     snprintf(line, sizeof line,
-             "fuxi hal: loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u/%u dsp %u/%u late %u/%u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx",
+             "[fuxi-hal] loads %u unknown %u trace %u writes %u frames %u gaps %u vol %u/%u peak %u/%u dsp %u/%u late %u/%u clock %u/%d tbfix %u io pri %d tc %d req %u last %#llx",
              dg->loads, dc, tc, dg->writes, dg->frames_total, dg->gaps, dg->volume_milli, dg->volume_sets, curPeak, dg->mix_peak,
              dspOut, dspIn, outLate, outHoles, dg->host_clock, dg->host_clock_result, tbFix, dg->io_pri, dg->io_tc, req,
              (unsigned long long)native_audio_requests[(req + 15) % 16]);
     IOLog("%s\n", line);
     for (uint32_t i = lastDiag; i < dc && i < SHENG_AUDIO_DIAG_SLOTS; ++i) {
         const uint32_t v = dg->selector[i], w = dg->where[i];
-        IOLog("fuxi hal: unknown #%u '%c%c%c%c' object %u scope '%c'\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), w >> 24,
+        IOLog("[fuxi-hal] unknown #%u '%c%c%c%c' object %u scope '%c'\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), w >> 24,
               fourcc(w, 0));
     }
     for (uint32_t i = lastTrace; i < tc && i < SHENG_AUDIO_TRACE_SLOTS; ++i) {
         const uint32_t v = tr->entry[i][0], w = tr->entry[i][1];
-        IOLog("fuxi hal: trace #%u '%c%c%c%c' %#x where %#x\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), v, w);
+        IOLog("[fuxi-hal] trace #%u '%c%c%c%c' %#x where %#x\n", i, fourcc(v, 24), fourcc(v, 16), fourcc(v, 8), fourcc(v, 0), v, w);
     }
     const char *paths = reinterpret_cast<const char *>(dg) - SHENG_AUDIO_DIAG_OFFSET + SHENG_AUDIO_PATHS_OFFSET;
     for (uint32_t i = 0; i < SHENG_AUDIO_PATHS_SLOTS; ++i) {
         char path[SHENG_AUDIO_PATH_BYTES];
         memcpy(path, paths + i * SHENG_AUDIO_PATH_BYTES, sizeof path);
         path[sizeof path - 1] = 0;
-        if (path[0]) IOLog("fuxi hal: path failed #%u %s\n", i, path);
+        if (path[0]) IOLog("[fuxi-hal] path failed #%u %s\n", i, path);
     }
     lastDiag = dc; lastTrace = tc; lastWrites = dg->writes; lastVol = dg->volume_sets; lastLoads = dg->loads;
     lastReq = req; lastGaps = dg->gaps; lastPri = dg->io_pri;
 }
-// fuxi: "fuxi audio:" rows whenever the stats change (every 250 ms for 4 minutes, then every 5 s).
+// fuxi: "[fuxi-audio]" rows whenever the stats change (every 250 ms for 4 minutes, then every 5 s).
 void audioLogThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "fuxi-audio-log");
     int32_t last[16] = {}, lastMic[16] = {}, lastCap[8] = {};
@@ -1483,20 +1483,20 @@ void audioLogThread(void *, wait_result_t) {
         for (unsigned i = 0; i < 16; ++i) if (i != 2 && i != 4 && i != 5 && s[i] != last[i]) changed = true;
         if (!changed && (tick % 240) != 0) continue;
         memcpy(last, s, sizeof last); memcpy(lastMic, m, sizeof lastMic); memcpy(lastCap, c, sizeof lastCap); memcpy(lastAmps, a, sizeof lastAmps);
-        IOLog("fuxi audio: stage %d dsp %d answers %d map %#x sent %d back %d amps %#x pll %#x err %#x smmu %#x bus %#x/%#x op %#x i2cfail %d io %#x ms %d pa %#llx\n",
+        IOLog("[fuxi-audio] stage %d dsp %d answers %d map %#x sent %d back %d amps %#x pll %#x err %#x smmu %#x bus %#x/%#x op %#x i2cfail %d io %#x ms %d pa %#llx\n",
               s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15], (unsigned long long)native_audio_pa);
         {
             const ShengAudioDiag *dg = sheng_audio_diag();
-            IOLog("fuxi audio svc: state %d ahs %d open %d close %d calls %d refused %d maps %d mapfail %d | hal loads %u writes %u frames %u\n",
+            IOLog("[fuxi-audio-svc] state %d ahs %d open %d close %d calls %d refused %d maps %d mapfail %d | hal loads %u writes %u frames %u\n",
                   (int)native_audio_service[0], (int)native_audio_service[6], (int)native_audio_service[1], (int)native_audio_service[2], (int)native_audio_service[3],
                   (int)native_audio_service[4], (int)native_audio_service[5], (int)native_audio_service[8],
                   dg ? dg->loads : 0u, dg ? dg->writes : 0u, dg ? dg->frames_total : 0u);
         }
         for (unsigned i = 0; i < CS35_AMPS; ++i)
-            IOLog("fuxi audio: amp %u @%#x devid %#x rev %#x st1 %#x st3 %#x\n", i, cs35_address(i), a[i][0], a[i][1], a[i][2], a[i][3]);
-        if (m[0]) IOLog("fuxi mic: stage %d prm %d rail %#x swr %#x link %#x devs %#x id %#x/%#x efuse %#x chip %#x tx %#x va %#x int %#x ms %d\n",
+            IOLog("[fuxi-audio] amp %u @%#x devid %#x rev %#x st1 %#x st3 %#x\n", i, cs35_address(i), a[i][0], a[i][1], a[i][2], a[i][3]);
+        if (m[0]) IOLog("[fuxi-mic] stage %d prm %d rail %#x swr %#x link %#x devs %#x id %#x/%#x efuse %#x chip %#x tx %#x va %#x int %#x ms %d\n",
                         m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[15]);
-        if (c[0]) IOLog("fuxi mic-cap: stage %d dsp %d ask %d back %d bytes %d peak %d mean %d nz %d ready %d\n",
+        if (c[0]) IOLog("[fuxi-mic-cap] stage %d dsp %d ask %d back %d bytes %d peak %d mean %d nz %d ready %d\n",
                         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], gAudio.micReady ? 1 : 0);
     }
 }

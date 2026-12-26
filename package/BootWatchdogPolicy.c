@@ -101,7 +101,7 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if (reset == 2) setup = 1;
  if (setup == 1 && (error = sheng_boot_setup_reset(p, scratch))) {
   sheng_watchdog_policy_status = error;
-  printf("fuxi setup flags reset failed: %d\n", error);
+  printf("[fuxi-launch-policy] setup flags reset failed: %d\n", error);
   return error;
  }
  if (!enabled && !jobs[0] && !enable_jobs[0] && !lite) {
@@ -170,7 +170,7 @@ done:
   }
  }
  sheng_watchdog_policy_status = error;
- printf("fuxi launch policy: %d (disable-watchdogd=%d lite=%d)\n", error, enabled, lite);
+ printf("[fuxi-launch-policy] %d (disable-watchdogd=%d lite=%d)\n", error, enabled, lite);
  return error;
 }
 #if FUXI_HWDT_SECS_BAKE

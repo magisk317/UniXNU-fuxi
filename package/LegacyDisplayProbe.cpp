@@ -378,7 +378,7 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
     }
     native_legacy_frame_count = n + 1;
     if (n < NATIVE_LEGACY_FRAMES)
-        printf("fuxi-fb: frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n", n, kind, count, minx, miny, maxx, maxy);
+        printf("[fuxi-fb] frame %u kind %u: %llu lit pixels in (%llu,%llu)-(%llu,%llu)\n", n, kind, count, minx, miny, maxx, maxy);
 }
 
 volatile uint32_t native_legacy_frame_colors[8][4];
@@ -448,7 +448,7 @@ void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t bytes) {
     if (native_legacy_copy_n <= 32) {
         uint64_t frequency;
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-        printf("fuxi-fb: copy %u: %llu bytes in %llu us\n", (unsigned)native_legacy_copy_n, bytes, frequency ? ticks * 1000000 / frequency : 0);
+        printf("[fuxi-fb] copy %u: %llu bytes in %llu us\n", (unsigned)native_legacy_copy_n, bytes, frequency ? ticks * 1000000 / frequency : 0);
     }
 }
 
@@ -558,7 +558,7 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
                 if (qcom_usb_debug_register_screenshot(fuxiUsbScreenshotCapture, &usbScreenshotFb)) {
                     usbScreenshotBuffer = shotBuf;
                     usbScreenshotMapping = mapping;
-                    IOLog("fuxi-usb: registered direct-aware GOP screenshot %ux%u stride=%u (%zu B)\n",
+                    IOLog("[fuxi-usb] registered direct-aware GOP screenshot %ux%u stride=%u (%zu B)\n",
                           width, height, fb.stride, rgbBytes);
                 } else {
                     qcom_usb_debug_set_screenshot_buffer(nullptr, 0);
@@ -1145,7 +1145,7 @@ static void fuxiDisplayDiagThread(void *, wait_result_t) {
     // its struct while its internal lock is held on the master CPU; this renderer is not
     // pinned, so that row is best-effort. The authoritative verdict line is the kernel
     // worker's "QCOM USB WORKER ..." console print.
-    printf("fuxi-screen: console renderer thread up\n");
+    printf("[fuxi-screen] console renderer thread up\n");
     // After the display handover keep running (single QUD status row at the top) until the
     // full 1300 ticks: qcom_usb_debug_init runs in late bsd_init, i.e. after the logo, so the
     // status only becomes meaningful once userspace already owns the screen.
