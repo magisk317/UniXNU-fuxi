@@ -28,7 +28,7 @@ public:
                 if (properties && properties->serialize(s)) strlcpy(text, s->text(), sizeof(text));
                 s->release();
             }
-            printf("fuxi-netstack: setProperties #%u: %s\n", n + 1, text);
+            printf("[fuxi-netstack] setProperties #%u: %s\n", n + 1, text);
         }
         return kIOReturnSuccess;
     }
@@ -59,7 +59,7 @@ public:
             return kIOReturnError;
         }
         const uint32_t n = __atomic_fetch_add(&fuxi_netstack_opens, 1, __ATOMIC_RELAXED) + 1;
-        printf("fuxi-netstack: IONetworkStack opened #%u (type %u)\n", n, (unsigned)type);
+        printf("[fuxi-netstack] IONetworkStack opened #%u (type %u)\n", n, (unsigned)type);
         *handler = client;
         return kIOReturnSuccess;
     }
@@ -75,7 +75,7 @@ extern "C" void fuxi_network_stack_probe(void) {
         OSSafeReleaseNULL(sym);
         if (exists) {
             fuxi_netstack_state = 2;
-            printf("fuxi-netstack: %s already registered\n", name);
+            printf("[fuxi-netstack] %s already registered\n", name);
             return;
         }
     }
@@ -105,5 +105,5 @@ extern "C" void fuxi_network_stack_probe(void) {
     stack->registerService();
     stack->release();
     fuxi_netstack_state = 1;
-    printf("fuxi-netstack: IONetworkStack registered\n");
+    printf("[fuxi-netstack] IONetworkStack registered\n");
 }
