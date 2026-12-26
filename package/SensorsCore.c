@@ -298,6 +298,22 @@ static void found(SnsCore *c, unsigned kind, const SscSuidEvent *e)
         end(c);
     }
     if (c->ops->found) c->ops->found(CTX, kind);
+
+    /* LH2: completion by kind-set, not by the daemon's DONE event. The
+     * SSC_MSG_SUID_DONE_EVENT on the LOOKUP connection has never arrived in
+     * any capture ("discovery done" 0 hits in the whole corpus), so the 15 s
+     * timeout census line fired every boot with missing=none. Declare the
+     * discovery done here once every configured kind is bound; the daemon's
+     * DONE event, should it ever come, still wins the race either way. */
+    if (!c->discovery_done) {
+        unsigned still_missing = 0;
+        for (unsigned k = 0; k < PaganiSensorKinds; ++k)
+            if (c->cfg.type[k][0] && !c->sensor[k].found) still_missing++;
+        if (!still_missing) {
+            c->discovery_done = 1;
+            discovery_line(c, "done");
+        }
+    }
 }
 
 static void list_line(SnsCore *c, const SscSuidEvent *e)
