@@ -12,7 +12,7 @@
 @@ -8686,6 +8688,45 @@
  	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
  	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
- 	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
+ 	printf("[fuxi-wifi-mount] service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
 +	/* fuxi audio: mount /private/var/ngpu/audio over /System/Library/Audio/Plug-Ins/HAL without MNT_UNION
 +	 * (matching UniXNU-sheng): AppleAOPAudioPlugin and usbaudiodxpc wait for AOP hardware absent on SM8550,
 +	 * causing VirtualAudio's deferred initialization to time out ("No Audio Device Available").
@@ -51,7 +51,7 @@
 +		native_audio_hal_status = audio_error;
 +		audio_status = audio_error;
 +	}
-+	printf("audio: plug-in mount stage %d status %d\n", audio_stage, audio_status);
++	printf("[fuxi-audio-mount] plug-in mount stage %d status %d\n", audio_stage, audio_status);
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);

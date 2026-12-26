@@ -12,14 +12,14 @@
 +	native_gpu_addon_mount(p, scratch, 0x600, wifi_xpc_source, sizeof(wifi_xpc_source),
 +	    wifi_xpc_point, sizeof(wifi_xpc_point), "/System/Library/xpc/foreground_user_endpoints.plist",
 +	    "/System/Library/xpc/launchd.plist", &wifi_cache_stage, &wifi_cache_status);
-+	printf("wifi: launchd cache mount stage %d status %d\n", wifi_cache_stage, wifi_cache_status);
++	printf("[fuxi-wifi-mount] launchd cache mount stage %d status %d\n", wifi_cache_stage, wifi_cache_status);
 +	/* xpcproxy's system policy requires a system executable entry point. */
 +	static const char wifi_bin_source[] = "/private/var/ngpu/wifi-bin", wifi_bin_point[] = "/usr/libexec";
 +	static volatile int wifi_bin_stage, wifi_bin_status;
 +	native_gpu_addon_mount(p, scratch, 0x600, wifi_bin_source, sizeof(wifi_bin_source),
 +	    wifi_bin_point, sizeof(wifi_bin_point), "/usr/libexec/launchd_cache_loader",
 +	    "/usr/libexec/unixnu-wpa_supplicant", &wifi_bin_stage, &wifi_bin_status);
-+	printf("wifi: service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
++	printf("[fuxi-wifi-mount] service executable mount stage %d status %d\n", wifi_bin_stage, wifi_bin_status);
  	native_cryptex_os_view(p, scratch);
  	native_gestalt_cache_drop(p, scratch);
  	native_ls_store_drop(p, scratch);
