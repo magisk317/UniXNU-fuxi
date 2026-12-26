@@ -650,15 +650,18 @@ void probeOne(const Sensor &s, uintptr_t gcc, uintptr_t camcc) {
         // our own OFF write collapsed the domain inside the read window.
         // Correct ladder per try: OFF -> settle -> ON (bit0 re-assert) -> wait.
         // Failure-only per-try witnesses (ctrl+status) for the deep case.
-        for (; gdscTry < 3 && !gdsc; ++gdscTry) {
-            wr32(camcc, kTitanGdscr, gdscFound & ~1u);
-            IOSleep(10u * (gdscTry + 1u));                    // 10/20/30 ms off-gap
-            wr32(camcc, kTitanGdscr, gdscFound | 1u);         // re-assert SW enable before waiting
-            gdsc = waitBits(camcc, kTitanGdscr + 4, 1u << 16, 1u << 16, 100000);
-            if (!gdsc) IOLog("[fuxi-cam] %s gdsc try%u ctrl=%x st=%x\n",
-                             s.name, gdscTry + 1u, rd32(camcc, kTitanGdscr), rd32(camcc, kTitanGdscr + 4));
-            if (gdsc) wr32(camcc, kTitanGdscr, rd32(camcc, kTitanGdscr) | (1u << 11));
-        }
+        // knife-180 (T162 whitewash: the 179 ladder OFF-dwell collapsed ALL
+        // four titan domains and the re-asserted SW enable never brought
+        // status bit16 back inside any 100 ms wait, ctrl readback enabling
+        // throughout). Consequence: the historic gtry=1 "wins" were the
+        // pre-OFF residual status caught in the first poll, and every
+        // mclk/idle/ack face since was observed with SW enable cleared =
+        // self-made zeros. Non-destructive census: NEVER write GDSCR; the
+        // summary now reports the untouched pre-state (gtry=0 marks census).
+        const uint32_t gctrl = gdscFound;
+        const uint32_t gst = rd32(camcc, kTitanGdscr + 4);
+        gdsc = (gst >> 16) & 1u;
+        IOLog("[fuxi-cam] %s gdsc census ctrl=%x st=%x\n", s.name, gctrl, gst);
     }
     const uint32_t cfg = gdsc ? rd32(camcc, s.mclkRcg + 4) : 0;
     if (gdsc) {
