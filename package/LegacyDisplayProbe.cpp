@@ -704,12 +704,22 @@ static void fuxiDpuTopLog(unsigned sec) {
           fuxiMdpVal(0x28000u), fuxiMdpVal(0x28014u), fuxiMdpVal(0x28038u), fuxiMdpVal(0x28030u),
           fuxiMdpVal(0x2a000u), fuxiMdpVal(0x2a014u), fuxiMdpVal(0x2a038u), fuxiMdpVal(0x2a030u),
           fuxiMdpVal(0x2c000u), fuxiMdpVal(0x2c014u), fuxiMdpVal(0x2c038u), fuxiMdpVal(0x2c030u));
-    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pact=%x fl=%x st=%x c16000 top=%x f4=%x pact=%x fl=%x st=%x intf00=%x\n",
+    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pact=%x fl=%x st=%x c16000 top=%x f4=%x pact=%x fl=%x st=%x intf00=%x tear=%x auto=%x\n",
           sec,
           fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
           fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
           fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu),
-          fuxiMdpVal(0x35000u)); // fuxi(171) intf00 per-beat (retired ransom)
+          fuxiMdpVal(0x35000u), // fuxi(171) intf00 per-beat (retired ransom)
+          // fuxi(175) INTF liveness pair (tear/auto): the LAST reads in the beat. Same 4K page
+          // as intf00 - page proven ALIVE at runtime per-beat since knife-171c (t150/t152, 20
+          // beats, zero faults); supersedes the k66 caution-removal for the 0x35 page only.
+          // Tree blessing: glue init reads the SAME offsets intf1Tear/intf1Auto
+          // (build-fuxi-legacy-display-27.py). Semantics UNRESOLVED in-tree: R1 positive
+          // control first - no display convictions ride on a dead counter (T153-KNIFE fork
+          // table). No backend exists on this line (frameCounter consumers are dead code:
+          // ShengDpu9Backend.cpp is comment-only, gDpuBackendOps set only in Test harnesses),
+          // so these register reads are the ONLY retirement/liveness window.
+          fuxiMdpVal(0x35284u), fuxiMdpVal(0x352b4u));
     // fuxi(171) ransom retired to census: t148 shipped ransom35000 v=0 (one-shot latch,
     // 0x35000 block ALIVE). The read is promoted to a per-beat intf00 field on the
     // c-line above (fixer T148 verdict 4). 0x36000 stays unread - its ransom is a
