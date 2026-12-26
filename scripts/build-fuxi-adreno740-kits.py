@@ -36,7 +36,9 @@ staged = out / 'fuxi-src'
 if staged.exists():
     shutil.rmtree(staged)
 shutil.copytree(driver, staged, ignore=shutil.ignore_patterns('.git'))
-for name in ('cpu-table-replay.patch',):
+# world-p2 W3: cpu-table-replay.patch was absorbed upstream into Adreno740 8518725 (#47);
+# the world pin carries the table-switch logic natively, so the era patch is not applied.
+for name in ():
     subprocess.run(['patch', '-f', '-F', '0', '-p1', '-i', DEVICE / 'patches/adreno740' / name],
                    cwd=staged, check=True)
 trace_hash = hashlib.sha256()
