@@ -1,0 +1,22 @@
+The DYLD shared-region unnest notice in vm_unnest_badness() prints once for every process that unnests
+the shared region: 84 lines per boot on the golden corner (launchd, fsck, then one per xpcproxy), every
+line the same sentence with only name, pid and map pointer changing. The printf is base xnu text in our
+kernel tree (non-x86 branch); no earlier patch touches it. Cap it at the first line per boot: the first
+line names the shape, the rest are the same shape with a new pid. The x86 branch is untouched (arm64e
+kernel). The DTrace probe and the return path are unchanged.
+
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -862,6 +862,11 @@
+ #if defined(__x86_64__)
+ 	printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint until the target exits.\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
+ #else
+-	printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint almost permanently (until the shared region is re-slid).\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
++	/* fuxi(LH2): one line per boot; the rest are the same sentence with a new pid. */
++	static unsigned long fuxi_unnest_reports;
++	if (fuxi_unnest_reports < 1) {
++		fuxi_unnest_reports = fuxi_unnest_reports + 1;
++		printf("%s[%d] triggered unnest of range 0x%qx->0x%qx of DYLD shared region in VM map %p. While not abnormal for debuggers, this increases system memory footprint almost permanently (until the shared region is re-slid).\n", current_proc()->p_comm, proc_getpid(current_proc()), (uint64_t)s, (uint64_t)e, (void *) VM_KERNEL_ADDRPERM(m));
++	}
+ #endif
+ }
