@@ -740,6 +740,21 @@ def adapt_fuxi_legacy_display(source):
             '                IOLog("NativeLegacyDisplay: canvas=%ux%u physical=%ux%u\\n",width,height,(unsigned)video.v_width,(unsigned)video.v_height);\n'
             '                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);',
         ),
+        # gfb-defaults knife (GD1): bake poison 9daddd0 vsync-family defaults onto the golden
+        # GFB (poison cpp:403/2686/3799/3897). Values only; boot args still override (no vsync
+        # arg baked). Verbatim poison literals; see GFB-DEFAULTS-EMULATION-KNIFE.md K3.
+        ('unsigned hz=0;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;',
+         'unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;'),
+        ('unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));',
+         'unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));'),
+        ('unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n'
+         '        uint8_t timingData[80]={};',
+         'unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;\n'
+         '        uint8_t timingData[80]={};'),
+        ('unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;\n'
+         '        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;',
+         'unsigned hz=120;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=120;\n'
+         '        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;'),
     ]
     for old, new in replacements:
         require(source.count(old) == 1, f'Cannot locate NativeLegacyDisplay DPU anchor: {old[:80]!r}')
