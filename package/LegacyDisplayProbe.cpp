@@ -692,6 +692,19 @@ static void fuxiDpuTopLog(unsigned sec) {
           fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
           fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
           fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu));
+    // fuxi(170) INTF RANSOM SINGLE READ (t148 carrier, fixer T147-VERDICT section 4): ONE
+    // sacrificial read of 0x35000+0x00 per boot, placed AFTER the safe whitelist five prints.
+    // One-shot by static latch; NO second address ever rides along (0x36000 is the NEXT knife's
+    // ransom, never this round). Chosen first: glue init read 0x35000 exactly once among the INTF
+    // blocks (init-tense precedent, build script L359-362) + the intf1<->f4-bit1 naming wager.
+    // Output is shape-independent — a static topology fact ships even on an L round.
+    // Alive = block clocked, raw value banked for leg-C decode. Dead = EDL, and EDL proves the
+    // 0x35000 block dead (zero-gesture auto-loop; full dump BEFORE Sahara DONE, hard-gated).
+    static bool sRansom170Done = false;
+    if (!sRansom170Done) {
+        sRansom170Done = true;
+        IOLog("[fuxi-dputop t=%us] ransom35000 v=%x\n", sec, fuxiMdpVal(0x35000u));
+    }
 }
 
 static void fuxiDpuDiagLog(unsigned sec) {
