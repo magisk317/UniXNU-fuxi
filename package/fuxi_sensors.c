@@ -595,7 +595,7 @@ fuxi_sensors_start(void)
         copy_sensor_type(gConfig.type[PaganiSensorLight], "fuxisensorsals", "fuxi,sensors-als", "ambient_light");
     }
     copy_sensor_type(gConfig.type[PaganiSensorProximity], "fuxisensorsprox", "fuxi,sensors-prox", "proximity");
-    copy_sensor_type(gConfig.type[PaganiSensorPressure], "fuxisensorspressure", "fuxi,sensors-pressure", "pressure");
+    copy_sensor_type(gConfig.type[PaganiSensorPressure], "fuxisensorspressure", "fuxi,sensors-pressure", ""); // fuxi(171) K-S1: no pressure hardware; unconfigured keeps discovery_done reachable; DT override stays live
     if (compass) {
         copy_sensor_type(gConfig.type[PaganiSensorRotv], "fuxisensorsrotv", "fuxi,sensors-rotv", "akm_rotv");
         copy_sensor_type(gConfig.type[PaganiSensorMagCal], "fuxisensorsmagcal", "fuxi,sensors-mag-cal", "mag_cal");
