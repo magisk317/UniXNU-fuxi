@@ -704,22 +704,36 @@ static void fuxiDpuTopLog(unsigned sec) {
           fuxiMdpVal(0x28000u), fuxiMdpVal(0x28014u), fuxiMdpVal(0x28038u), fuxiMdpVal(0x28030u),
           fuxiMdpVal(0x2a000u), fuxiMdpVal(0x2a014u), fuxiMdpVal(0x2a038u), fuxiMdpVal(0x2a030u),
           fuxiMdpVal(0x2c000u), fuxiMdpVal(0x2c014u), fuxiMdpVal(0x2c038u), fuxiMdpVal(0x2c030u));
-    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pact=%x fl=%x st=%x c16000 top=%x f4=%x pact=%x fl=%x st=%x intf00=%x tear=%x auto=%x\n",
+    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pact=%x fl=%x st=%x c16000 top=%x f4=%x pact=%x fl=%x st=%x intf00=%x tear=%x auto=%x enR=%x fc=%x lc=%x tlc=%x\n",
           sec,
           fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
           fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
           fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu),
           fuxiMdpVal(0x35000u), // fuxi(171) intf00 per-beat (retired ransom)
-          // fuxi(175) INTF liveness pair (tear/auto): the LAST reads in the beat. Same 4K page
-          // as intf00 - page proven ALIVE at runtime per-beat since knife-171c (t150/t152, 20
-          // beats, zero faults); supersedes the k66 caution-removal for the 0x35 page only.
+          // fuxi(175) INTF pair (tear/auto): PROVEN STATIC CONFIG at t153 R1
+          // (one unique tuple tear=1 auto=80000001 across all beats while panel
+          // verifiably scanning). Same 4K page
+          // as intf00 - page proven ALIVE at runtime per-beat since knife-171c (t150/t152/
+          // t153, 50 beats this ride, zero faults); supersedes the k66 caution-removal for
+          // the 0x35 page only.
           // Tree blessing: glue init reads the SAME offsets intf1Tear/intf1Auto
-          // (build-fuxi-legacy-display-27.py). Semantics UNRESOLVED in-tree: R1 positive
-          // control first - no display convictions ride on a dead counter (T153-KNIFE fork
-          // table). No backend exists on this line (frameCounter consumers are dead code:
-          // ShengDpu9Backend.cpp is comment-only, gDpuBackendOps set only in Test harnesses),
-          // so these register reads are the ONLY retirement/liveness window.
-          fuxiMdpVal(0x35284u), fuxiMdpVal(0x352b4u));
+          // (build-fuxi-legacy-display-27.py). No backend exists on this line
+          // (frameCounter consumers are dead code: ShengDpu9Backend.cpp is comment-only,
+          // gDpuBackendOps set only in Test harnesses), so register reads are the ONLY
+          // retirement/liveness window.
+          fuxiMdpVal(0x35284u), fuxiMdpVal(0x352b4u),
+          // fuxi(176) INTF counter quad (enR/fc/lc @ +0xA8/0xAC/0xB0, tlc @ +0x2B0):
+          // the liveness RE-SCOUT after R1 went negative. Offset anchors = mainline
+          // dpu_hw_intf.h (INTF_FRAME_LINE_COUNT_EN 0x0A8 / FRAME_COUNT 0x0AC /
+          // LINE_COUNT 0x0B0) + tear-line-count candidate 0x2B0. In-tree grep (scout
+          // seat ses_d4e7379f7ffegW4SyJmcDRys7C + chair recheck): ZERO definitions
+          // and ZERO writes of 0x0A8 anywhere in glue/kit/GopFramebuffer trees =
+          // unknown-value READS whose safety is carried by page pedigree (0x35 page
+          // alive t148/150/152/153). Strictly READ-ONLY: the 0x350A8 enable-write
+          // stays reserved as a separate policy knife (t155, V2a branch). Fork table
+          // V1-V3 in knife175/T153-VERDICT-AND-T154.md sec.8.
+          fuxiMdpVal(0x350a8u), fuxiMdpVal(0x350acu), fuxiMdpVal(0x350b0u),
+          fuxiMdpVal(0x352b0u));
     // fuxi(171) ransom retired to census: t148 shipped ransom35000 v=0 (one-shot latch,
     // 0x35000 block ALIVE). The read is promoted to a per-beat intf00 field on the
     // c-line above (fixer T148 verdict 4). 0x36000 stays unread - its ransom is a
