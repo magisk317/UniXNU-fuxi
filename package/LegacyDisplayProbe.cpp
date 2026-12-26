@@ -72,6 +72,13 @@ extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
 extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
 extern "C" volatile uint32_t native_legacy_direct[14];
+
+// fuxi(173) G6: sticky display-ack witness for screenshot provenance (E-17).
+// Latched from the knife-171 flush-witness counters (fw/fbr/fpar = native_
+// dpu_direct_info slots 16/18/20) on the [fuxi-snap-io] beat below; read by the
+// QUD SCREENSHOT meta emitter (scripts/build-fuxi-usb-debug.py fuxi(173)) so
+// every shot self-reports "taken under flips=N, ack=A".
+extern "C" volatile uint32_t fuxi_display_ack_seen = 0;
 extern "C" volatile uint32_t native_legacy_formats[10];
 extern "C" volatile uint32_t native_dpu_direct_info[24]; // fuxi(171): slots 16..20 = glue flush-witness
 extern "C" volatile uint64_t native_legacy_e1_stats[16];
@@ -670,10 +677,20 @@ static void fuxiDpuTopLog(unsigned sec) {
     }
     // kAllPipes[10] full sweep (fixer k63 §1): "the pipe the driver writes" vs "the pipe ABL scans"
     // is only separable with all ten per beat. Fields per SSPP: srcSize+0x00 src0+0x14 opMode+0x38 fmt+0x30.
-    IOLog("[fuxi-dputop t=%us] mdp=%x p4000 sz=%x src=%x op=%x fmt=%x p6000 sz=%x src=%x op=%x fmt=%x\n",
+    // fuxi(173) G2+G4: flip provenance + wall-clock epoch tick on the block
+    // header (F-protocol G2/G4). Counters already exist in this image and
+    // probeNowUs() is in hand; zero new hardware reads - this is the fixed-
+    // beat census line, not the hot path.
+    static unsigned sTopPrevFlips = 0;
+    const unsigned topFlips = (unsigned)native_legacy_direct[0];
+    const unsigned topDFlips = topFlips - sTopPrevFlips;
+    sTopPrevFlips = topFlips;
+    const unsigned long long topTickMs = (unsigned long long)(probeNowUs() / 1000u);
+    IOLog("[fuxi-dputop t=%us] mdp=%x p4000 sz=%x src=%x op=%x fmt=%x p6000 sz=%x src=%x op=%x fmt=%x | flips=%u dflips=%u tick=%llu\n",
           sec, fuxiMdpVal(0x0u),
           fuxiMdpVal(0x4000u), fuxiMdpVal(0x4014u), fuxiMdpVal(0x4038u), fuxiMdpVal(0x4030u),
-          fuxiMdpVal(0x6000u), fuxiMdpVal(0x6014u), fuxiMdpVal(0x6038u), fuxiMdpVal(0x6030u));
+          fuxiMdpVal(0x6000u), fuxiMdpVal(0x6014u), fuxiMdpVal(0x6038u), fuxiMdpVal(0x6030u),
+          topFlips, topDFlips, topTickMs);
     IOLog("[fuxi-dputop t=%us] p8000 sz=%x src=%x op=%x fmt=%x pa000 sz=%x src=%x op=%x fmt=%x\n",
           sec,
           fuxiMdpVal(0x8000u), fuxiMdpVal(0x8014u), fuxiMdpVal(0x8038u), fuxiMdpVal(0x8030u),
@@ -829,7 +846,7 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
         // 1=interrupt-context bail, 2=interrupts-disabled bail.
 // fuxi(171) witness tail fw/fwc/fbr/ftar/fpar: glue writes slots 16..20 at every
 // CTL_FLUSH write (last value, count, immediate 0x18/0x14/0x12c readbacks).
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x\n",
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x tick=%llu\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
@@ -838,7 +855,14 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
                (unsigned)native_legacy_prepare_wait_us,
                (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8],
                native_dpu_direct_info[16], native_dpu_direct_info[17], native_dpu_direct_info[18],
-               native_dpu_direct_info[19], native_dpu_direct_info[20]);
+               native_dpu_direct_info[19], native_dpu_direct_info[20],
+               (unsigned long long)(probeNowUs() / 1000u));
+        // fuxi(173) G6: latch the sticky ack witness from the flush-witness
+        // counters just reported (slots 16/18/20 = fw/fbr/fpar; values already
+        // in hand above; one store per beat, zero new sources).
+        if (native_dpu_direct_info[16] || native_dpu_direct_info[18] ||
+            native_dpu_direct_info[20])
+            fuxi_display_ack_seen = 1;
         fuxiRoundPulse(round, sec, "io");
         {
             char gbuf[224];

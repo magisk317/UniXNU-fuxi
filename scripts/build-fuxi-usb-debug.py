@@ -49,6 +49,11 @@ ALLOWED_IMPORTS = {
     # fuxi(74): the SBU TX mirror sink defined by BootProcessProbe.c (same
     # kernel image, self-gated on fuxi-sbu=1), like the two above.
     '_fuxi_sbu_log',
+    # fuxi(173): G6 shot provenance - the legacy-display flip counter (defined by
+    # the generated display glue) and the sticky ack witness
+    # (LegacyDisplayProbe.cpp), stamped onto every SCREENSHOT meta reply.
+    '_native_legacy_direct',
+    '_fuxi_display_ack_seen',
 }
 
 REQUIRED_EXPORTS = {
@@ -1264,6 +1269,24 @@ static int fuxi_usb_power_on(void)
                          + str(dwc_text99.count(e99_anchor)))
     dwc_text99 = dwc_text99.replace(e99_anchor, e99_c + e99_anchor, 1)
     dwc_src99.write_text(dwc_text99)
+    # fuxi(173) G6: SCREENSHOT meta provenance stamp (E-17; see ALLOWED_IMPORTS
+    # note). Writer fragments only - this TU keeps the zero-snprintf discipline.
+    g173_anchor = '        (void)sxnu_control_writer_text(&writer, info.rle ? " encoding=rle" : " encoding=rgb");\n'
+    g173_c = (
+        '        /* fuxi(173): provenance stamp - until a live scanout witness\n'
+        '         * exists, panel truth = naked eye + dputop census, never the\n'
+        '         * shot; each shot self-reports its flip/ack state (G6). */\n'
+        '        extern volatile uint32_t native_legacy_direct[14];\n'
+        '        extern volatile uint32_t fuxi_display_ack_seen;\n'
+        '        (void)sxnu_control_writer_text(&writer, " flips=");\n'
+        '        (void)sxnu_control_writer_decimal(&writer, native_legacy_direct[0]);\n'
+        '        (void)sxnu_control_writer_text(&writer, " ack=");\n'
+        '        (void)sxnu_control_writer_decimal(&writer, fuxi_display_ack_seen);\n'
+    )
+    if dbg_text.count(g173_anchor) != 1:
+        raise SystemExit('fuxi(173): shot-meta anchor count '
+                         + str(dbg_text.count(g173_anchor)))
+    dbg_text = dbg_text.replace(g173_anchor, g173_anchor + g173_c, 1)
     dbg_src.write_text(dbg_text)
 
     defines = [
