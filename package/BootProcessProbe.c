@@ -765,6 +765,9 @@ extern unsigned long cs_native4k_ready_blobs;
 extern uint64_t cs_native4k_read_ticks;
 extern uint64_t cs_native4k_hash_ticks;
 extern uint64_t cs_native4k_bytes;
+// fuxi(164): trap-v5-min needs the DPU flip counter (defined in the
+// legacy-display glue, extern "C" volatile uint32_t[14]; index 0 = flips).
+extern volatile uint32_t native_legacy_direct[14];
 
 void fuxi_stall_diag_tick(unsigned sec);
 
@@ -849,7 +852,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	 * Floor 300 s plus twelve ~30 s snapshots hands back near t+660 s, far outside
 	 * a slow-but-live boot (healthy RAM boots reach desktop around 180 s). */
 	const struct fuxi_watch_row *sb = &gSnap.watched[0];
-	int sb_on_post = sb->present && sb->fp_bytes >= (32ull << 20); /* trap-v4: fp-only. 51c: 37 min screen-off deep idle held fp=101MB flat with thr at floor 19 vs the old 16 threshold - thread margin thin, resident memory huge */
+	int sb_on_post = sb->present && (sb->fp_bytes >= (32ull << 20) || native_legacy_direct[0] > 0u); /* trap-v4: fp-only (51c rationale kept). trap-v5-min: ALSO exempt draws with DPU flips > 0 - the fp-only bell censored the two candidate-healthy shapes (t138 escaped only via fp=46MB luck, t140 N-shape killed at the fixed 635 bell with flips=15 climbing). Loss-lottery draws always have flips=0, so L-side behavior is bit-identical. Owner-approved 2026-12-26. */
 	if (sec >= 300 && !sb_on_post) {
 		if (++g_plateau_snaps == 12) {
 			char ln[160];
