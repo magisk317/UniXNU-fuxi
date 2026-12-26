@@ -614,6 +614,70 @@ void native_legacy_display_probe(void) {
     native_legacy_display_checkpoint();
 }
 
+// fuxi(167): [fuxi-dputop] live-register re-read census (display-on series #2, knife-167). READ-ONLY by
+// construction: reads ONLY offsets the dpu-direct glue itself proves at init (build-fuxi-legacy-display-27.py
+// SSPP discover loop +0x00/+0x14/+0x30, +0x38 opMode write, CTL ring +0x14/+0xf4/+0x12c/+0x18/+0x1c,
+// INTF 0x35000 +0x00/+0x284/+0x2b4 + 0x36000 +0x00) = fixer census table k63 §1 (PP world absent k62).
+// t144 correction on record: native_dpu_direct_info is an INIT SNAPSHOT, zero hardware liveness (E-16
+// family) — this census re-reads the real registers per diag beat. 0x34800/0x37000 are EXPLORATORY raw
+// prints (k63 third-instance clause, no bit semantics asserted). 0xdeadbeef = that page failed to map.
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+static volatile uint32_t *gFuxiMdpPages[64];
+static bool gFuxiMdpFailed[64];
+static bool fuxiMdpRd(unsigned off, uint32_t &out) {
+    const unsigned idx = off >> 12;
+    if (idx >= 64u) return false;
+    volatile uint32_t *pg = gFuxiMdpPages[idx];
+    if (!pg) {
+        if (gFuxiMdpFailed[idx]) return false;
+        const vm_offset_t va = ml_io_map_unmappable(0x90000000u + (vm_offset_t(idx) << 12), 0x1000,
+                                                    0x7 /* VM_WIMG_IO */);
+        if (!va) { gFuxiMdpFailed[idx] = true; return false; }
+        pg = gFuxiMdpPages[idx] = reinterpret_cast<volatile uint32_t *>(va);
+    }
+    out = pg[(off & 0xfff) / 4];
+    return true;
+}
+static uint32_t fuxiMdpVal(unsigned off) {
+    uint32_t v = 0;
+    return fuxiMdpRd(off, v) ? v : 0xdeadbeefu;
+}
+static void fuxiDpuTopLog(unsigned sec) {
+    // kAllPipes[10] full sweep (fixer k63 §1): "the pipe the driver writes" vs "the pipe ABL scans"
+    // is only separable with all ten per beat. Fields per SSPP: srcSize+0x00 src0+0x14 opMode+0x38 fmt+0x30.
+    IOLog("[fuxi-dputop t=%us] mdp=%x p4000 sz=%x src=%x op=%x fmt=%x p6000 sz=%x src=%x op=%x fmt=%x\n",
+          sec, fuxiMdpVal(0x0u),
+          fuxiMdpVal(0x4000u), fuxiMdpVal(0x4014u), fuxiMdpVal(0x4038u), fuxiMdpVal(0x4030u),
+          fuxiMdpVal(0x6000u), fuxiMdpVal(0x6014u), fuxiMdpVal(0x6038u), fuxiMdpVal(0x6030u));
+    IOLog("[fuxi-dputop t=%us] p8000 sz=%x src=%x op=%x fmt=%x pa000 sz=%x src=%x op=%x fmt=%x\n",
+          sec,
+          fuxiMdpVal(0x8000u), fuxiMdpVal(0x8014u), fuxiMdpVal(0x8038u), fuxiMdpVal(0x8030u),
+          fuxiMdpVal(0xa000u), fuxiMdpVal(0xa014u), fuxiMdpVal(0xa038u), fuxiMdpVal(0xa030u));
+    IOLog("[fuxi-dputop t=%us] p24000 sz=%x src=%x op=%x fmt=%x p26000 sz=%x src=%x op=%x fmt=%x\n",
+          sec,
+          fuxiMdpVal(0x24000u), fuxiMdpVal(0x24014u), fuxiMdpVal(0x24038u), fuxiMdpVal(0x24030u),
+          fuxiMdpVal(0x26000u), fuxiMdpVal(0x26014u), fuxiMdpVal(0x26038u), fuxiMdpVal(0x26030u));
+    IOLog("[fuxi-dputop t=%us] p28000 sz=%x src=%x op=%x fmt=%x p2a000 sz=%x src=%x op=%x fmt=%x p2c000 sz=%x src=%x op=%x fmt=%x\n",
+          sec,
+          fuxiMdpVal(0x28000u), fuxiMdpVal(0x28014u), fuxiMdpVal(0x28038u), fuxiMdpVal(0x28030u),
+          fuxiMdpVal(0x2a000u), fuxiMdpVal(0x2a014u), fuxiMdpVal(0x2a038u), fuxiMdpVal(0x2a030u),
+          fuxiMdpVal(0x2c000u), fuxiMdpVal(0x2c014u), fuxiMdpVal(0x2c038u), fuxiMdpVal(0x2c030u));
+    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pa=%x fl=%x st=%x c16000 top=%x f4=%x pa=%x fl=%x st=%x\n",
+          sec,
+          fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
+          fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
+          fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu));
+    IOLog("[fuxi-dputop t=%us] c17000 top=%x f4=%x pa=%x fl=%x st=%x c18000 top=%x f4=%x pa=%x fl=%x st=%x\n",
+          sec,
+          fuxiMdpVal(0x17014u), fuxiMdpVal(0x170f4u), fuxiMdpVal(0x1712cu), fuxiMdpVal(0x17018u), fuxiMdpVal(0x1701cu),
+          fuxiMdpVal(0x18014u), fuxiMdpVal(0x180f4u), fuxiMdpVal(0x1812cu), fuxiMdpVal(0x18018u), fuxiMdpVal(0x1801cu));
+    // INTF raw values (bit-naming is glue-comment grade only, k63 clause); 34800/37000 exploratory.
+    IOLog("[fuxi-dputop t=%us] intf35000 t=%x tear=%x ar=%x intf36000 t=%x x34800=%x x37000=%x\n",
+          sec,
+          fuxiMdpVal(0x35000u), fuxiMdpVal(0x35284u), fuxiMdpVal(0x352b4u),
+          fuxiMdpVal(0x36000u), fuxiMdpVal(0x34800u), fuxiMdpVal(0x37000u));
+}
+
 static void fuxiDpuDiagLog(unsigned sec) {
     const volatile uint32_t *u = native_ufs_dpu_smmu;
     const volatile uint32_t *c = native_ufs_dpu_check;
@@ -630,6 +694,7 @@ static void fuxiDpuDiagLog(unsigned sec) {
           sec, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0u, d[6], d[7], d[8],
           d[9], d[11], d[12], d[13],
           f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]);
+    fuxiDpuTopLog(sec);
     IOLog("[fuxi-data t=%us] persist st=%u hdr=%u wb=%u lba=%llu pages=%llu wr=%llu sync=%llu err=%llu | union=%d/%d ls=%d gestalt=%d | staged st=%d dirs=%d files=%d mib=%d fail=%d err=%d\n",
           sec, native_data_persist_state, native_data_persist_header, native_data_write_back,
           (unsigned long long)native_data_persist_first_lba, (unsigned long long)native_data_persist_pages,
