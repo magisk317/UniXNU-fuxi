@@ -786,9 +786,179 @@ def adapt_fuxi_legacy_display(source):
             '                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);',
         ),
     ]
+    # knife-166 (B2 kerfand-display): Kerfand display pacing core grafted onto this generation:
+    # NativeLatchClock on confirmedTime + fuxi_phase_us=3200 vsync PLL lead + the full r307/r391/r393/r394
+    # probe family (anim/ev/cadence/late/frame_info/fuxi_latch_us). The four frame-info plumbing virtuals and
+    # the iOS supportedFrameInfo key advertisement are OUT OF SCOPE (unclassified vtable slots in this
+    # generation's ABI extraction): presentation-time REPORTING stays inert, pacing levers + probe readout
+    # are the round. noteEv(V) also rides hwVblankTick (this generation's live-vsync census, probe-only).
+    replacements += [
+        ("""extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}""",
+         """extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}
+// fuxi r307: animation frame rate: flips that came within 50 ms of the previous one, and the sum of those intervals (us).
+extern "C" {volatile uint32_t native_legacy_anim[4];}
+// fuxi r394 PROBE: display events with times (V vsync sent, S swap in, F its GPU work done, P flip written, L latched); frozen 24 events after a late frame.
+extern "C" {volatile uint64_t native_legacy_ev_t[128]; volatile uint8_t native_legacy_ev_c[128]; volatile uint32_t native_legacy_ev_n, native_legacy_ev_stop;}
+static inline void noteEv(uint8_t c) {
+ const uint32_t n=native_legacy_ev_n;if(native_legacy_ev_stop && n>=native_legacy_ev_stop)return;
+ native_legacy_ev_t[n&127]=mach_absolute_time();native_legacy_ev_c[n&127]=c;native_legacy_ev_n=n+1;
+}
+// fuxi r391 PROBE: cadence strings, one character per frame = interval in 120 Hz refreshes ('1'..'6', '-' for longer gaps): [0] flips, [1] swaps validated.
+extern "C" {volatile uint8_t native_legacy_cadence[2][1024]; volatile uint32_t native_legacy_cadence_n[2];}
+extern "C" {volatile uint32_t native_legacy_late[2][3],native_legacy_swap_phase,native_legacy_fence_last;volatile uint64_t native_legacy_latch_at;}
+static inline void noteCadence(unsigned k) {
+ static uint64_t last[2];const uint64_t now=mach_absolute_time();uint64_t ns=0;absolutetime_to_nanoseconds(now-last[k],&ns);last[k]=now;
+ const uint64_t r=(ns+4166666ull)/8333333ull;const uint32_t n=native_legacy_cadence_n[k];
+ // fuxi r393 PROBE: [c] c=0 frame on time (interval 1), c=1 one refresh late (interval 2): {frames, us from the last latch to this swap, us of GPU fence wait}
+ if(k==0 && (r==1||r==2)) {const unsigned c=unsigned(r)-1;native_legacy_late[c][0]=native_legacy_late[c][0]+1;native_legacy_late[c][1]=native_legacy_late[c][1]+native_legacy_swap_phase;native_legacy_late[c][2]=native_legacy_late[c][2]+native_legacy_fence_last;}
+ if(k==0){noteEv('P');if(r==2 && !native_legacy_ev_stop && native_legacy_ev_n>100)native_legacy_ev_stop=native_legacy_ev_n+24;}
+ if(k==1)noteEv('S');
+ if(k==0)native_legacy_fence_last=0;
+ if(k==1){uint64_t p=0;absolutetime_to_nanoseconds(now-native_legacy_latch_at,&p);p/=1000;native_legacy_swap_phase=p>50000?50000:uint32_t(p);}
+ native_legacy_cadence[k][n&1023]=r>6?'-':uint8_t('0'+r);native_legacy_cadence_n[k]=n+1;
+}
+static inline void noteAnimFlip() {
+ noteCadence(0);
+ static uint64_t last=0;const uint64_t now=mach_absolute_time();
+ if(last){uint64_t ns=0;absolutetime_to_nanoseconds(now-last,&ns);if(ns<50000000ull){native_legacy_anim[0]=native_legacy_anim[0]+1;native_legacy_anim[1]=native_legacy_anim[1]+uint32_t(ns/1000);if(ns>=25000000ull)native_legacy_anim[3]=native_legacy_anim[3]+1;else if(ns>=12500000ull)native_legacy_anim[2]=native_legacy_anim[2]+1;}}
+ last=now;
+}"""),
+        ("""static const NativeDpuBackendOps *gDpuBackendOps=nullptr;""",
+         """// knife-166 (B2 kerfand-display): USB gesture benchmark. Store confirmed DPU latch times, never vsync ticks.
+extern "C" {
+uint32_t fuxi_latch_count, fuxi_latch_us[256];
+volatile uint32_t fuxi_phase_us=3200;
+}
+IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
+    __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
+extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob) __attribute__((weak));
+// knife-166: the arm64e.kernel link rejects the weak-undefined auth_ptr import (166c kernel.log:35), so give the
+// inert graft a weak no-op DEFINITION (same pattern as fuxi-slab-stubs.o in libFuxiTouchHid). It is unreachable in
+// this generation (frame_info[0] stays 0: no client can enable reporting), and the macOS harness still binds the
+// real swap_info_notify_dispatch_gated as a strong symbol, which wins over this weak stub in host fixture links.
+extern "C" void native_legacy_swap_info_dispatch(void *,void *) {}
+// knife-166 weak: this generation has no binding for the family's swap-info sender (the pin declares it only under
+// NATIVE_LEGACY_MACOS and the kernel link never saw it - t143-era). Weak makes the inert reporting graft link
+// (resolved to 0) and the guarded call below tells the truth: frame_info[3] stays 0 while [2] counts swaps.
+// iOS: the render server paces its display timer by the presentation times of the swaps (frame info notifications, type 3). Without
+// them the timer ran free at the nominal interval and drifted through the panel's refresh (r394: 8333 us against the panel's 8290 us).
+// [0] clients on, [1] word mask, [2] swaps reported, [3] notifications sent, [4] last send error, [5] period (ns), [6] latch seen
+// later than the clock: last us, [7] clock restarts.
+extern "C" {volatile uint32_t native_legacy_frame_info[8]; volatile uint32_t native_legacy_present_lead_us;}
+// The panel's latch is seen by polling, so always late by up to a few hundred us; the render server drops a time that is more than
+// 1/16 interval off. The clock follows the earliest sightings and learns the panel's real period.
+struct NativeLatchClock {
+    uint64_t est,ref;uint32_t count;uint64_t period;
+    uint64_t observe(uint64_t seen,uint64_t nominal) {
+        if(!nominal)return seen;
+        if(!period)period=nominal;
+        if(!est || seen+nominal/2<est || seen-est>nominal*240)return restart(seen);
+        const uint64_t n=(seen-est+period/2)/period;
+        if(!n)return est;
+        const uint64_t expected=est+n*period;count+=uint32_t(n);
+        if(seen<=expected)est=seen;
+        else {
+            const uint64_t over=seen-expected;
+            uint64_t ns=0;absolutetime_to_nanoseconds(over,&ns);native_legacy_frame_info[6]=uint32_t(ns/1000);
+            if(over>nominal/4)return restart(seen);
+            est=expected+over/64;
+        }
+        if(count>=480) {
+            const uint64_t measured=(est-ref)/count;
+            if(measured>nominal-nominal/32 && measured<nominal+nominal/32)period=measured;
+            uint64_t ns=0;absolutetime_to_nanoseconds(period,&ns);native_legacy_frame_info[5]=uint32_t(ns);
+            ref=est;count=0;
+        }
+        return est;
+    }
+    uint64_t restart(uint64_t seen) {est=ref=seen;count=0;native_legacy_frame_info[7]=native_legacy_frame_info[7]+1;return est;}
+};
+static const NativeDpuBackendOps *gDpuBackendOps=nullptr;"""),
+        ("""class NativeLegacyDisplay : public IOMobileFramebufferLegacy {""",
+         """class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+    NativeLatchClock latchClock;  // knife-166 (B2): panel-period learner; unconditional so both build branches carry it"""),
+        ("""        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;
+        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);""",
+         """        flip(directSlots[slot].iova,stride,&directSlots[slot]);directBoot=false;
+        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);noteAnimFlip();"""),
+        ("""                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
+                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);""",
+         """                flip(directSlots[slot].iova,uint32_t(sourceStride),&directSlots[slot]);directBoot=false;
+                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);noteAnimFlip();"""),
+        ("""        } else {
+            shownSlot=pendingSlot;pendingSlot=-1;
+        }
+        if(ops && ops->scanoutReleased)ops->scanoutReleased(ops->context);""",
+         """        } else {
+            shownSlot=pendingSlot;pendingSlot=-1;
+        }
+        native_legacy_latch_at=mach_absolute_time();noteEv('L');
+        if(ops && ops->scanoutReleased)ops->scanoutReleased(ops->context);"""),
+        ("""        const uint64_t confirmedTime=pending?0:latchNow;
+        if(snapshotPin.active()) {""",
+         """        const uint64_t confirmedTime=pending?0:latchClock.observe(latchNow,vsyncInterval);
+        if(!pending) {
+            uint64_t nsAt=0;
+            absolutetime_to_nanoseconds(latchNow,&nsAt);
+            uint32_t idx=__atomic_load_n(&fuxi_latch_count,__ATOMIC_RELAXED);
+            __atomic_store_n(&fuxi_latch_us[idx&255],uint32_t(nsAt/1000),__ATOMIC_RELAXED);
+            __atomic_store_n(&fuxi_latch_count,idx+1,__ATOMIC_RELEASE);
+        }
+        if(snapshotPin.active()) {"""),
+        ("""        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        const uint64_t now=mach_absolute_time();
+        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);""",
+         """        if(!vsyncWanted()){native_legacy_vsync_observed(2,vsyncHz);return;}
+        const uint64_t now=mach_absolute_time();
+        noteEv('V');native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);"""),
+        ("""        if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);""",
+         """        if(vsyncArmed && vsyncWanted() && vsyncTimer) {
+            noteEv('V');native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);"""),
+        ("""            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%vsyncInterval;""",
+         """            // fuxi r311: the render server's vsync leads the latch by 2 ms (a phone's vsync offset): a frame that takes up to
+            // 10.3 ms from its vsync to GPU done still makes the latch one period later instead of waiting a second one.
+            uint64_t leadAbs=0;nanoseconds_to_absolutetime(fuxi_phase_us*1000ull,&leadAbs);
+            if(leadAbs>=vsyncInterval/2)leadAbs=0;
+            const uint64_t rem=(vsyncNext+leadAbs-vsyncPllAnchor)%vsyncInterval;"""),
+        ("""#else
+    IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
+        // The original completion helper passes null optional outputs and
+        // ignores this IOReturn. GOP exposes no hardware completion telemetry.
+        if(count)*count=0;
+        return kIOReturnUnsupported;
+    }
+#endif""",
+         """#else
+    // knife-166 (B2 graft): Kerfand-era presentation-time completion reporting. This generation's ABI extraction
+    // leaves the four frame-info plumbing virtuals (doSwapInfoNotify, setFrameInfoNotificationState,
+    // setNotifyTagMaskGated, finfoSupportIOSharedQueue) as unclassified vtable slots, so they are NOT overridden
+    // and no client can turn reporting on: native_legacy_frame_info[0] stays 0 and this override stays inert
+    // (kIOReturnUnsupported as before). Kept for a slot-decoding round; the ACTIVE B2 levers are the latch clock
+    // (confirmedTime) and the vsync phase lead (fuxi_phase_us). NATIVE_LEGACY_FRAME_INFO wrapper stripped per spec.
+    struct SwapInfo {uint32_t swapID,pad;uint64_t words[5];};
+    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *count,uint32_t) override {
+        if(count)*count=0;
+        if(!pendingSwapTime || !native_legacy_frame_info[0])return kIOReturnUnsupported;
+        const uint64_t nowAbs=mach_absolute_time(),nowCont=mach_continuous_time();
+        uint64_t lead=0;nanoseconds_to_absolutetime(native_legacy_present_lead_us*1000ull,&lead);
+        const uint64_t shown=pendingSwapTime-lead;
+        if(shown>nowAbs)return kIOReturnUnsupported;
+        SwapInfo info={};info.swapID=swapID;info.words[0]=info.words[2]=nowCont-(nowAbs-shown);
+        native_legacy_frame_info[2]=native_legacy_frame_info[2]+1;
+        if(&native_legacy_swap_info_dispatch) {native_legacy_frame_info[3]=native_legacy_frame_info[3]+1;native_legacy_swap_info_dispatch(this,&info);}
+        return kIOReturnUnsupported;
+    }
+#endif"""),
+        ("""addValidated(request);stat(0);note(1,-1,request);""",
+         """addValidated(request);stat(0);noteCadence(1);note(1,-1,request);"""),
+    ]
     for old, new in replacements:
         require(source.count(old) == 1, f'Cannot locate NativeLegacyDisplay DPU anchor: {old[:80]!r}')
         source = source.replace(old, new, 1)
+    # knife-166 (B2): the fence probe rides BOTH GPU-fence accounting sites (probe-only, no behavior change).
+    require(source.count('lastFenceWaitUs=us;') == 2, 'B2 fence probe sites')
+    source = source.replace('lastFenceWaitUs=us;', "lastFenceWaitUs=us;native_legacy_fence_last=us;noteEv('F');")
     return source
 
 

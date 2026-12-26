@@ -13,7 +13,7 @@
 // knife-165 (B1 import, owner-approved 2026-12-27): Gunyah hwdt round knobs. All-zero = code
 // absent at compile time (kernel byte-identity preserved). Tagged armed rounds flip SECS_BAKE
 // to the bite seconds (e.g. 20); boot-args stay frozen in every bake (PE_parse stays optional).
-#define FUXI_HWDT_SECS_BAKE 20
+#define FUXI_HWDT_SECS_BAKE 0  // knife-166 (B2 candidate-desktop round): disarm per fixer ruling (sleep wiring absent = >20s deep sleep would bite)
 #define FUXI_HWDT_STALL_BAKE 0
 #define FUXI_HWDT_BOX 0
 #if FUXI_HWDT_SECS_BAKE
