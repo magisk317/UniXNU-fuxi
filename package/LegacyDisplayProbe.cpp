@@ -73,7 +73,7 @@ extern "C" volatile uint32_t native_ufs_dpu_check[8];
 extern "C" uint32_t native_ufs_dpu_live(unsigned reg);
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" volatile uint32_t native_legacy_formats[10];
-extern "C" volatile uint32_t native_dpu_direct_info[16];
+extern "C" volatile uint32_t native_dpu_direct_info[24]; // fuxi(171): slots 16..20 = glue flush-witness
 extern "C" volatile uint64_t native_legacy_e1_stats[16];
 extern "C" volatile uint32_t native_gpu_dcvs[15];
 extern "C" volatile uint32_t native_gpu_dcvs_windows[8];
@@ -687,24 +687,16 @@ static void fuxiDpuTopLog(unsigned sec) {
           fuxiMdpVal(0x28000u), fuxiMdpVal(0x28014u), fuxiMdpVal(0x28038u), fuxiMdpVal(0x28030u),
           fuxiMdpVal(0x2a000u), fuxiMdpVal(0x2a014u), fuxiMdpVal(0x2a038u), fuxiMdpVal(0x2a030u),
           fuxiMdpVal(0x2c000u), fuxiMdpVal(0x2c014u), fuxiMdpVal(0x2c038u), fuxiMdpVal(0x2c030u));
-    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pa=%x fl=%x st=%x c16000 top=%x f4=%x pa=%x fl=%x st=%x\n",
+    IOLog("[fuxi-dputop t=%us] p2e000 sz=%x src=%x op=%x fmt=%x | c15000 top=%x f4=%x pact=%x fl=%x st=%x c16000 top=%x f4=%x pact=%x fl=%x st=%x intf00=%x\n",
           sec,
           fuxiMdpVal(0x2e000u), fuxiMdpVal(0x2e014u), fuxiMdpVal(0x2e038u), fuxiMdpVal(0x2e030u),
           fuxiMdpVal(0x15014u), fuxiMdpVal(0x150f4u), fuxiMdpVal(0x1512cu), fuxiMdpVal(0x15018u), fuxiMdpVal(0x1501cu),
-          fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu));
-    // fuxi(170) INTF RANSOM SINGLE READ (t148 carrier, fixer T147-VERDICT section 4): ONE
-    // sacrificial read of 0x35000+0x00 per boot, placed AFTER the safe whitelist five prints.
-    // One-shot by static latch; NO second address ever rides along (0x36000 is the NEXT knife's
-    // ransom, never this round). Chosen first: glue init read 0x35000 exactly once among the INTF
-    // blocks (init-tense precedent, build script L359-362) + the intf1<->f4-bit1 naming wager.
-    // Output is shape-independent — a static topology fact ships even on an L round.
-    // Alive = block clocked, raw value banked for leg-C decode. Dead = EDL, and EDL proves the
-    // 0x35000 block dead (zero-gesture auto-loop; full dump BEFORE Sahara DONE, hard-gated).
-    static bool sRansom170Done = false;
-    if (!sRansom170Done) {
-        sRansom170Done = true;
-        IOLog("[fuxi-dputop t=%us] ransom35000 v=%x\n", sec, fuxiMdpVal(0x35000u));
-    }
+          fuxiMdpVal(0x16014u), fuxiMdpVal(0x160f4u), fuxiMdpVal(0x1612cu), fuxiMdpVal(0x16018u), fuxiMdpVal(0x1601cu),
+          fuxiMdpVal(0x35000u)); // fuxi(171) intf00 per-beat (retired ransom)
+    // fuxi(171) ransom retired to census: t148 shipped ransom35000 v=0 (one-shot latch,
+    // 0x35000 block ALIVE). The read is promoted to a per-beat intf00 field on the
+    // c-line above (fixer T148 verdict 4). 0x36000 stays unread - its ransom is a
+    // separate pre-ruled knife and never rides along.
 }
 
 static void fuxiDpuDiagLog(unsigned sec) {
@@ -832,17 +824,21 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
         fuxiRoundPulse(round, sec, "wifi");
         const volatile uint32_t *d = native_legacy_direct;
         // fuxi(163): prepare-call census rides this fixed 30 s line (hot-path print
-        // discipline, patch-lessons): pc=calls pr=last-reason pa=last-call-attempts
+        // discipline, patch-lessons): pc=calls pr=last-reason att=last-call-attempts (renamed fuxi(171): attempts, not an event)
         // pf=failures pu=total-wait-us. Reason codes: 0=attempt-0 pass (stub-true),
         // 1=interrupt-context bail, 2=interrupts-disabled bail.
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u pa=%u pf=%u pu=%uus | hap=%d(%d/%d)\n",
+// fuxi(171) witness tail fw/fwc/fbr/ftar/fpar: glue writes slots 16..20 at every
+// CTL_FLUSH write (last value, count, immediate 0x18/0x14/0x12c readbacks).
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
                d[0], d[9], d[11], d[12], d[13],
                native_legacy_prepare_calls, native_legacy_prepare_reason,
                native_legacy_prepare_attempts, native_legacy_prepare_failures,
                (unsigned)native_legacy_prepare_wait_us,
-               (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8]);
+               (int)native_haptics_stats[0], (int)native_haptics_stats[6], (int)native_haptics_stats[8],
+               native_dpu_direct_info[16], native_dpu_direct_info[17], native_dpu_direct_info[18],
+               native_dpu_direct_info[19], native_dpu_direct_info[20]);
         fuxiRoundPulse(round, sec, "io");
         {
             char gbuf[224];

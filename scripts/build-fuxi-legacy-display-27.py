@@ -196,7 +196,7 @@ def adapt_fuxi_legacy_display(source):
             '// [10] bootIova, [11] bootStride, [12] pipe0SrcSize, [13] pipe0Format,\n'
             '// [14] (intf1TimingEn&1) | ((intf1TearEn&1)<<8) | ((intf1AutoRef>>31)<<16) | ((intf2TimingEn&1)<<24),\n'
             '// [15] selfTestLatchUs.\n'
-            'extern "C" {volatile uint32_t native_dpu_direct_info[16];}',
+            'extern "C" {volatile uint32_t native_dpu_direct_info[24];}',
         ),
         (
             '        if(!ml && !directBoot && mdp && pool[entry].iova && mdp[(kVig[0]+0x14)/4]==pool[entry].iova)\n'
@@ -391,6 +391,7 @@ def adapt_fuxi_legacy_display(source):
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
             '        mdp[directCtlFlush/4]=directFlushMask;\n'
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        native_dpu_direct_info[16]=directFlushMask;native_dpu_direct_info[17]=native_dpu_direct_info[17]+1;native_dpu_direct_info[18]=mdp[directCtlFlush/4];native_dpu_direct_info[19]=mdp[(directCtlBase+0x14u)/4];native_dpu_direct_info[20]=mdp[(directCtlBase+0x12cu)/4];\n'
             '        auto waitFlushClear=[&]() -> uint32_t {\n'
             '            const uint64_t t0=mach_absolute_time();\n'
             '            for(unsigned spin=0;spin<800;++spin) {\n'
@@ -470,6 +471,7 @@ def adapt_fuxi_legacy_display(source):
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
             '        mdp[directCtlFlush/4]=directFlushMask;\n'
             '        __asm__ volatile("dsb sy" ::: "memory");\n'
+            '        native_dpu_direct_info[16]=directFlushMask;native_dpu_direct_info[17]=native_dpu_direct_info[17]+1;native_dpu_direct_info[18]=mdp[directCtlFlush/4];native_dpu_direct_info[19]=mdp[(directCtlBase+0x14u)/4];native_dpu_direct_info[20]=mdp[(directCtlBase+0x12cu)/4];\n'
             '        if(directNeedStart) {\n'
             '            mdp[directCtlStart/4]=1u;\n'
             '            __asm__ volatile("dsb sy" ::: "memory");\n'
