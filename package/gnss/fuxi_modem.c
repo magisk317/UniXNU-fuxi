@@ -276,6 +276,7 @@ typedef struct {
     uint32_t loc_retry_at_ms; /* knife-115: backoff deadline for rejected START */
     uint8_t loc_rejects;      /* knife-115: consecutive START rejection counter */
     uint8_t loc_probe;        /* knife-115: next probe variant (0..3 cycling) */
+    uint8_t loc_parked;       /* LH2: ladder exhausted; START resends parked until a re-arm */
     uint8_t loc_reg_rejects;  /* knife-117: consecutive REG rejection counter */
     uint8_t loc_reg_probe;    /* knife-117: next REG probe variant (0..3 cycling) */
     uint8_t loc_reg_inflight; /* knife-117: variant of the outstanding REG request */
@@ -373,6 +374,7 @@ static void fuxi_qrtr_new_server(void *context, uint32_t service, uint32_t insta
             link->loc_port = port;
             link->loc_state = 0;
             link->loc_last_tx_ms = 0;
+            link->loc_parked = 0u;
             link->loc_ba_sent = 0;  /* fuxi(141): new door address wipes the master seat */
             link->loc_start_pending = 0;  /* fuxi(144): a new door may open a fresh window */
             link->loc_lock_step = 0;  /* fuxi(142): the ladder is per-connect too */
@@ -1142,6 +1144,7 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
         link->loc_last_tx_ms = now;
         link->loc_rejects = 0u;
         link->loc_probe = 0u;
+        link->loc_parked = 0u;   /* LH2: screen wake re-arms the ladder */
         if (fuxi_gnss_send_start(link) == 0) link->loc_state = 2;
         return;
     }
@@ -1186,6 +1189,7 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
             }
         }
     } else if (link->loc_state == 2) {
+        if (link->loc_parked) return;   /* LH2: parked after exhausting the ladder */
         if (link->loc_rejects == 0u) {
             if ((uint32_t)(now - link->loc_last_tx_ms) >= 3000u &&
                 fuxi_gnss_send_start_variant(link, 0u) == 0) link->loc_last_tx_ms = now;
@@ -1202,6 +1206,14 @@ static void fuxi_gnss_loc_poll(fuxi_modem_link *link)
             link->loc_probe = (uint8_t)(link->loc_probe + 1u);
             if (link->loc_rejects < 4u) link->loc_rejects++;
             link->loc_retry_at_ms = now + (3000u << link->loc_rejects);
+            if (link->loc_probe >= 8u) {
+                /* LH2: two full variant cycles refused: park with a census
+                 * line instead of resending forever at the 48 s cap. The
+                 * screen-wake resume (state 4), a session success and a
+                 * re-announced LOC service all clear the park. */
+                link->loc_parked = 1u;
+                printf("[gnss] START parked after %u refused ladder sends (modem rejects every variant; re-arms on screen wake or relink)\n", (unsigned)link->loc_probe);
+            }
         }
     }
 }
@@ -1313,6 +1325,7 @@ static void fuxi_gnss_loc_receive(fuxi_modem_link *link, const uint8_t *body, ui
             link->loc_state = 3;
             link->loc_rejects = 0u;
             link->loc_probe = 0u;
+            link->loc_parked = 0u;
             printf("[gnss] QMI_LOC session active\n");
         } else if (msg_id == 0x0022u && result != 0u) {
             /* knife-115: first rejection arms the ladder (err=3/46 forever as of t119) */
