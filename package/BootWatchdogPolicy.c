@@ -9,6 +9,7 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+#include "fuxi_bid.h" // fuxi-bid: build identity, generated at build time (gitignored)
 
 // knife-165 (B1 import, owner-approved 2026-12-27): Gunyah hwdt round knobs. All-zero = code
 // absent at compile time (kernel byte-identity preserved). Tagged armed rounds flip SECS_BAKE
@@ -74,6 +75,14 @@ static int append_job_state(const char **cursor, int disabled) {
 static int append_job(const char **cursor) { return append_job_state(cursor, 1); }
 
 int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
+ // fuxi-bid: one early identity line per boot (static guard covers repeated calls).
+ // Deterministic by construction: both strings are git SHAs baked by the build
+ // script into package/fuxi_bid.h; no timestamps reach the kernel.
+ static int fuxi_bid_printed;
+ if (!fuxi_bid_printed) {
+ 	fuxi_bid_printed = 1;
+ 	printf("[fuxi-bid] board=%s core=%s\n", FUXI_BID_BOARD_SHA, FUXI_BID_CORE_SHA);
+ }
  #if FUXI_HWDT_SECS_BAKE
  	fuxi_hwdt_start();  // knife-165 hook: once-only; bakes gate everything downstream
  #endif

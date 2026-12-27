@@ -6,3 +6,4 @@ __pycache__/
 *.pyc
 .DS_Store
 .build-logs/
+package/fuxi_bid.h
