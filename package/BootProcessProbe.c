@@ -74,7 +74,7 @@ void fuxi_sbu_log(const char *line);  // this file tail: SBU mirror, fuxi-sbu=1
 
 #define FUXI_TOP_CPU 5
 #define FUXI_TOP_MEM 5
-#define FUXI_WATCHED 11
+#define FUXI_WATCHED 12
 #define FUXI_THR_MAX 48   /* fuxi(a35): watched thread-table depth */
 #define FUXI_PREV_SLOTS 512
 #define FUXI_PREV_PROBE 8
@@ -102,6 +102,7 @@ static const char *const kWatchedProcs[FUXI_WATCHED] = {
 	"lsd",
 	"launchd",  /* fuxi(63): t24 named the black hole = launchd's RPC inbox (114 deep, head kid 0x400000CF frozen). It was the only watched-able prime suspect missing from the table. */
 	"frameworkd",  /* fuxi(158): the RPC middleman every UI proc parks behind */
+	"sharingd",  /* fuxi(a73): com.apple.SharingServices endpoint never answers all boot (R247 keyboard 48s stall); watch its parks */
 };
 
 struct fuxi_prev_thr {
