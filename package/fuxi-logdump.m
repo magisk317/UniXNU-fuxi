@@ -56,6 +56,10 @@ static const char *const kDefaultProcesses[] = {
     // fuxi(a57): + RemoteViewServices (the UIKeyboard remote-view host: the a56 window
     // showed InputUI scene build -> 59 s gap -> RKW with zero visibility inside it).
     "InputUI", "kbd", "dasd", "backboardd", "RemoteViewServices",
+    // fuxi(a74): MG-cache builder watch. 48 clients ENOENT the MobileGestalt cache every
+    // boot; MobileGestaltHelper (pid sighted as p=123) prints ZERO MGCache lines - the
+    // roster is the only way to see whether it refuses, fails, or never wakes.
+    "MobileGestaltHelper",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];
@@ -288,11 +292,19 @@ static void fuxi_crash_peek(const char *needle, size_t maxBytes, char *lastSig)
         // a forward-biased wide window so env=%@ (our JSON) and the head of the
         // runtime info=%@ dictionary both fit in one printed row.
         "cannot be defined in both",
+        // fuxi(a74): imageIndex -> binary map so the frames windows symbolicate offline
+        // (dasd SIGABRT hunt).
+        "\"usedImages\"",
     };
     (void)maxBytes;  // head-serial cap retired by the scanner
-    size_t budget = 6400;
+    size_t budget = 12800;  // a74: a73 starved before "frames":[ - dasd .ips repeats exception/termination 15x each
     for (size_t t = 0; t < sizeof(toks) / sizeof(toks[0]); ++t) {
         int hits = 0;
+        // a74: these strings repeat once per crash entry in a multi-entry .ips with
+        // identical content; one window carries the face (dasd: 15x each starved frames).
+        const int dupTok = (!strcmp(toks[t], "\"termination\"") || !strcmp(toks[t], "\"exception\"")
+            || !strcmp(toks[t], "\"signal\"") || !strcmp(toks[t], "\"faultingThread\"")
+            || !strcmp(toks[t], "\"triggered\""));
         const char *p = strstr(txt, toks[t]);
         while (p && hits < 4 && budget >= 400) {
             const long off = (long)(p - txt);
@@ -302,11 +314,14 @@ static void fuxi_crash_peek(const char *needle, size_t maxBytes, char *lastSig)
             // window on "frames":[ so threads[0] (faultingThread:0 in every .ips seen)
             // rides the log line; capped at two windows so the 6400 B budget survives.
             const int framesTok = strcmp(toks[t], "\"frames\":[") == 0;
+            const int imagesTok = strcmp(toks[t], "\"usedImages\"") == 0;
             if (framesTok && hits >= 2) break;
-            long start = off - (wide ? 40 : framesTok ? 12 : 160);
+            if (dupTok && hits >= 1) break;
+            long start = off - (wide ? 40 : framesTok ? 12 : imagesTok ? 20 : 160);
             if (start < 0) start = 0;
-            int len = wide ? 1500 : framesTok ? 2400 : 340;
+            int len = wide ? 1500 : framesTok ? 2400 : imagesTok ? 2000 : 340;
             if ((size_t)start + (size_t)len > got) len = (int)(got - (size_t)start);
+            if ((size_t)len > budget) len = (int)budget;  // a74: clamp (old code could wrap the size_t)
             printf("[fuxi-jobs] cr| %s#%d@%ld %.*s\n", needle, hits, off, len, txt + start);
             budget -= (size_t)len;
             ++hits;
@@ -366,6 +381,13 @@ static void fuxi_lookup_probe(double at)
     // (the connection-activation failure lives in a domain this daemon cannot see),
     // while a port would mean it IS system-registered and the refusal sits elsewhere.
     fuxi_lookup_one("com.apple.springboard.sbdisplay", 1);
+    // fuxi(a74): the keyboard-48s endpoint + the dead MG cache helper. SharingServices
+    // kr splits "sharingd never checked the name in" (0x44e) from "name live, runloop
+    // blocked" (0 +port while clients still 4099). mobilegestalt.xpc lookup doubles as
+    // the launchd on-demand trigger - if the helper wakes and builds the cache, the
+    // 48-line face cures itself and the roster proves the mechanism.
+    fuxi_lookup_one("com.apple.SharingServices", 1);
+    fuxi_lookup_one("com.apple.mobilegestalt.xpc", 1);
     fflush(stdout);
 }
 
@@ -417,6 +439,8 @@ static void fuxi_job_probe(double at, int crashPeek)
     static char sigDasd[256], sigSb[256];
     (void)crashPeek;  // retired gate: 3rd-pass-only dasd peek predates the dedup
     fuxi_crash_peek("dasd", 4096, sigDasd);
+    static char sigBt[256];
+    fuxi_crash_peek("bluetoothd", 4096, sigBt);  // a74: pid-cycle hunt (267->488 per boot)
     // fuxi(a40) SpringBoard crash witness: the a37 SB brk pc (runtime 0x1a43bdd78,
     // unslid 0x18fcadd78) = BoardServices +[BSServiceConnectionListener
     // _listenerWithManager:configuration:handler:] hitting brk #0 right after

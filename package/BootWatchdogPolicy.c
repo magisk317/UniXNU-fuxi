@@ -84,6 +84,12 @@ static int fuxi_seed_dir(proc_t p, uint64_t scratch, const char *path, int quiet
 static const char *const fuxi_seed_list[] = {
  "/private/var/keybags",
  "/private/var/MobileAsset/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.linguisticdata/shared_locks",
+ /* a74 (MG-cache hunt): the SystemGroup container for the MobileGestalt cache is never
+  * created in this provisioning world - 48 clients (bluetoothd/wifip2pd/dasd...) log
+  * "Could not open .../com.apple.MobileGestalt.plist: No such file or directory" per
+  * boot. SystemGroup paths are computed (no registration needed), so a pre-created dir
+  * makes the raw path live. */
+ "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
 };
 #define FUXI_SEED_N (int)(sizeof(fuxi_seed_list) / sizeof(fuxi_seed_list[0]))
 static void fuxi_seed_dirs(proc_t p, uint64_t scratch) {
@@ -97,13 +103,26 @@ static void fuxi_seed_dirs(proc_t p, uint64_t scratch) {
 /* a73 (R247): seed dirs must be WRITABLE by their runtime owner. kbd/mobileassetd run as
  * mobile (uid 501, /private/etc/passwd); a72 created root-owned 0755 = kbd lock errors
  * persisted (t=181 linguisticdata face). keybags: keybagd plist carries no UserName = root. */
-static int fuxi_seed_is_mobileasset(const char *path) {
-	const char *pre = "/private/var/MobileAsset";
+static int fuxi_seed_prefix(const char *path, const char *pre) {
 	const char *a = path, *b = pre;
 	while (*b) { if (*a++ != *b++) return 0; }
 	return 1;
 }
-static int fuxi_seed_mkdir_kpi(vnode_t dvp, char *leaf, uid_t uid, gid_t gid) {
+/* a74: per-tree owner/mode. MobileAsset locks: mobile (501). containers/MG cache: the
+ * writer identity is feature-flag-conditional in com.apple.mobilegestalt.xpc.plist
+ * (mobile vs _mobilegestalthelper 293), so the leaf is root-owned 0777 and both can write. */
+static void fuxi_seed_owner(const char *path, uid_t *uid, gid_t *gid, int *mode) {
+	*uid = 0;
+	*gid = 0;
+	*mode = S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH;
+	if (fuxi_seed_prefix(path, "/private/var/MobileAsset")) {
+		*uid = 501;
+		*gid = 501;
+	} else if (fuxi_seed_prefix(path, "/private/var/containers")) {
+		*mode = 0777;
+	}
+}
+static int fuxi_seed_mkdir_kpi(vnode_t dvp, char *leaf, uid_t uid, gid_t gid, int mode) {
 	struct componentname cn;
 	struct vnode_attr va;
 	vfs_context_t ctx = vfs_context_kernel();
@@ -120,7 +139,7 @@ static int fuxi_seed_mkdir_kpi(vnode_t dvp, char *leaf, uid_t uid, gid_t gid) {
 	VATTR_INIT(&va);
 	VATTR_SET(&va, va_uid, uid);
 	VATTR_SET(&va, va_gid, gid);
-	VATTR_SET(&va, va_mode, S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+	VATTR_SET(&va, va_mode, (mode_t)mode);
 	VATTR_SET(&va, va_type, VDIR);
 	va.va_vaflags = VA_EXCLUSIVE;
 	error = VNOP_MKDIR(dvp, &np, &cn, &va, ctx);
@@ -133,13 +152,8 @@ static int fuxi_seed_mkdir_kpi(vnode_t dvp, char *leaf, uid_t uid, gid_t gid) {
 static int fuxi_seed_tree_kpi(const char *path) {
 	uid_t uid;
 	gid_t gid;
-	if (fuxi_seed_is_mobileasset(path)) {
-		uid = 501;
-		gid = 501;
-	} else {
-		uid = 0;
-		gid = 0;
-	}
+	int mode;
+	fuxi_seed_owner(path, &uid, &gid, &mode);
 	char buf[256];
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t cur = NULLVP;
@@ -166,7 +180,7 @@ static int fuxi_seed_tree_kpi(const char *path) {
 		*slash = '\0';
 		error = vnode_lookupat(&buf[i], VNODE_LOOKUP_NOFOLLOW, &nxt, ctx, cur);
 		if (error == ENOENT) {
-			error = fuxi_seed_mkdir_kpi(cur, &buf[i], uid, gid);
+			error = fuxi_seed_mkdir_kpi(cur, &buf[i], uid, gid, mode);
 			if (error == 0)
 				error = vnode_lookupat(&buf[i], VNODE_LOOKUP_NOFOLLOW, &nxt, ctx, cur);
 		}
