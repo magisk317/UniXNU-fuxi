@@ -1,0 +1,28 @@
+{
+  "kernelcache_sha256": "8a79fc2ab61b6e2fee5203feac7ece0fc0e8a6d853e025ac2d533fa47dade4aa",
+  "description": "24C101 prelink ceilings after the C101 prelink-alignment knife (2026-12-28): the reviewed fixture grew +7 functions (csproc_get_teamid, the three launch_constraint_data byte getters, ubc_upl_commit_range, mach_vm_region, IOService SetProperties_Invoke; 169 records) and +5 g*ActionKey data entries (74 records), and os-profiles/ios-27.3.1-24C101-v57ap registers darwin26-launch-constraint-kpi.patch (ipados-27.0.1 precedent position) so the AMFI trio has real native accessors. Remaining allowances are the era-carry-over benign set only: the 24A446 twin's shapes (AppleARMPlatform, AppleImage4, Image4 x4) plus this donor's AppleARMWatchdogTimer panic-binding site (clang 21 does not inflate panic_with_options to the Apple release shape) and its 0xfffffe0007044f88 era carry-over import. The 0xfffffe000b238df4 device-gate waiver allowances of the a6-demo round are removed: with the flipped anchor shipped those sites are original-branch; a reappearance is a real regression. Keys are pre-slide donor coordinates (collection_slide 0x1f000000000 subtracted). Provenance: ceilings narrowed from the a6 report a31b392b; the a7 qualification round's report sha is appended to this file post-qualification.",
+  "source_report_sha256": "a31b392bd42d9d716985975c347f12e6f3193b7c24218423668925f39042b422",
+  "required_original_branches": [],
+  "missing": {
+    "com.apple.driver.AppleARMWatchdogTimer": {
+      "0xfffffe0007044f88": 1
+    }
+  },
+  "stubbed": {
+    "com.apple.driver.AppleARMPlatform": {
+      "0xfffffe000b3cfffc": 1
+    },
+    "com.apple.driver.AppleARMWatchdogTimer": {
+      "0xfffffe000b52f674": 1
+    },
+    "com.apple.security.AppleImage4": {
+      "0xfffffe000b54088c": 1
+    },
+    "com.apple.security.Image4": {
+      "0xfffffe000b23a310": 1,
+      "0xfffffe000b23a388": 1,
+      "0xfffffe000b23a3f4": 1,
+      "0xfffffe000b23a414": 1
+    }
+  }
+}

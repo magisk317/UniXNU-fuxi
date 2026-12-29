@@ -1,0 +1,15 @@
+--- a/osfmk/corpses/task_corpse.h
++++ b/osfmk/corpses/task_corpse.h
+@@ -59,7 +59,11 @@
+ #if XNU_TARGET_OS_WATCH
+ #define DEFAULT_TOTAL_CORPSES_ALLOWED 4
+ #else /* XNU_TARGET_OS_WATCH */
+-#define DEFAULT_TOTAL_CORPSES_ALLOWED 5
++/* fuxi(120): stock 5 lets crash storms starve crash reports
++ * (kern_exit.c "Too many corpses being created"); the fuxi debug
++ * line needs a wider gate.  Runtime knob stays available:
++ * sysctl kern.total_corpses_allowed. */
++#define DEFAULT_TOTAL_CORPSES_ALLOWED 24
+ #endif /* XNU_TARGET_OS_WATCH */
+ 
+ #define TOTAL_USER_FAULTS_ALLOWED 1

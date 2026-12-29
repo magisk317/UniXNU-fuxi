@@ -1,0 +1,129 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -393,6 +393,107 @@
+ static int exec_activate_image(struct image_params *imgp);
+ static int exec_copyout_strings(struct image_params *imgp, user_addr_t *stackp);
+ static int load_return_to_errno(load_return_t lrtn);
++/* fuxi(a18) exec witness v2: capped image-activation telemetry, whitelist-aware.
++ * a17 proved launchd never even attempts kbd (no row at all = fork C). But the
++ * v3(a20): failed execs now carry the REQUESTED path via copyinstr of
++ * ip_user_fname - the only name a spawn-death has. (v1 saturated at t~40s,
++ *  v2 added budgets+whitelist; v3 adds the ENOENT identity capture that the
++ *  a19 pid-block respawn storm left unnamed.
++ * v4(a21): a20 post-mortem - copyinstr from the BOOT context (pid1/bsd_init,
++ *  no user context registered) data-aborted at _copyinstr+0x3c and the panic
++ *  cave parked init's thread: launchd never loaded, procs=2 forever. Only
++ *  pid!=1 userland spawns may copyinstr; boot execs stay nameless "?".
++ * v6(a23): xpcproxy ok-row suppression -> periodic aggregate counter. a22
++ *  evidence: /usr/libexec/xpcproxy argv0 rows ate 440 of 943 [fuxi-ex] rows
++ *  while carrying ZERO identity (the XPC service name lives in argv[1],
++ *  which the witness never reads). xpcproxy FAILURES still print a26: plain-ok rows print-gated too (whitelist-or-failure only); they stay counted and announce at saturation. a34: HorizonSetup ENOENT is a settled face - print-suppressed at the source, the fail budget still burns.
++ */
++#define FUXI_EXECW_FAIL_CAP 400
++#define FUXI_EXECW_OK_CAP   4000
++#define FUXI_EXECW_WL_CAP   4000
++static uint32_t fuxi_execw_fail_logged;
++static uint32_t fuxi_execw_ok_logged;
++static uint32_t fuxi_execw_wl_logged;
++static uint32_t fuxi_execw_xpc_ok;
++
++static const char *const fuxi_execw_wl[] = {
++	"kbd", "WindowServer", "SpringBoard", "backboardd", "loginwindow",
++	"perftoolsd", "usertouch", "TouchServer", "animated", "notifyd",
++	"dasd", "keybagd", "mobileassetd", "UserEventAgent", "runningboardd",
++};
++
++static bool
++fuxi_execw_whitelisted(const char *path)
++{
++	size_t plen = strlen(path);
++	for (unsigned i = 0; i < sizeof(fuxi_execw_wl) / sizeof(fuxi_execw_wl[0]); i++) {
++		/* kernel EXPORT_HDRS declares strnstr, not strstr (a18 build burn) */
++		if (strnstr(path, fuxi_execw_wl[i], plen) != NULL) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static void
++fuxi_exec_witness(proc_t p, struct image_params *imgp, int error)
++{
++	uint32_t *budget;
++	uint32_t cap;
++	char pathbuf[512];
++	int pathlen = (int)sizeof(pathbuf);
++	size_t fuxi_execw_len = 0;
++	bool wl;
++
++	pathbuf[0] = '\0';
++	if (imgp->ip_vp != NULLVP) {
++		if (vn_getpath(imgp->ip_vp, pathbuf, &pathlen) != 0) {
++			pathbuf[0] = '?';
++			pathbuf[1] = '\0';
++		}
++	} else if (imgp->ip_user_fname != USER_ADDR_NULL &&
++	    p->p_pid != 1 &&
++	    copyinstr(imgp->ip_user_fname, pathbuf, (int)sizeof(pathbuf), &fuxi_execw_len) == 0 &&
++	    pathbuf[0] != '\0') {
++		/* exec failed but the caller's stack is intact: this is the
++		 * path launchd asked for (posix_spawn argv0 = ProgramArguments[0]). */
++	} else {
++		pathbuf[0] = '?';
++		pathbuf[1] = '\0';
++	}
++	/* fuxi(a23) witness v6: xpcproxy successes carry no identity (argv0 is the
++	 * proxy) and dominated the a22 log. Aggregate-count them; failures below
++	 * still route to the fail bucket. */
++	if (error == 0 && strnstr(pathbuf, "/xpcproxy", strlen(pathbuf)) != NULL) {
++		fuxi_execw_xpc_ok = fuxi_execw_xpc_ok + 1;
++		if ((fuxi_execw_xpc_ok % 100) == 0) {
++			printf("[fuxi-ex] xpcproxy-ok total=%u\n", fuxi_execw_xpc_ok);
++		}
++		return;
++	}
++	wl = (pathbuf[0] != '-' && pathbuf[0] != '?') ? fuxi_execw_whitelisted(pathbuf) : (error != 0);
++	if (wl) {
++		budget = &fuxi_execw_wl_logged;
++		cap = FUXI_EXECW_WL_CAP;
++	} else if (error != 0) {
++		budget = &fuxi_execw_fail_logged;
++		cap = FUXI_EXECW_FAIL_CAP;
++	} else {
++		budget = &fuxi_execw_ok_logged;
++		cap = FUXI_EXECW_OK_CAP;
++	}
++	if (*budget >= cap) {
++		if (*budget == cap) {
++			*budget = cap + 1;
++			printf("[fuxi-ex] %s budget saturated\n",
++			    wl ? "whitelist" : ((error != 0) ? "fail" : "ok"));
++		}
++		return;
++	}
++	*budget = *budget + 1;
++	if ((wl || error != 0) && strnstr(pathbuf, "HorizonSetup", sizeof(pathbuf)) == NULL) printf("[fuxi-ex]%s pid=%d err=%d %s\n", wl ? "*" : " ", p->p_pid, error, pathbuf);
++}
++
+ static int execargs_alloc(struct image_params *imgp);
+ static int execargs_free(struct image_params *imgp);
+ static int exec_check_permissions(struct image_params *imgp);
+@@ -5253,6 +5354,7 @@
+ 	 * as 0 and pretends the call succeeded.
+ 	 */
+ 	error = exec_activate_image(imgp);
++	fuxi_exec_witness(p, imgp, error);
+ #if defined(HAS_APPLE_PAC)
+ 	const uint8_t disable_user_jop = imgp->ip_flags & IMGPF_NOJOP ? TRUE : FALSE;
+ 	ml_task_set_jop_pid_from_shared_region(new_task, disable_user_jop);
+@@ -6328,6 +6430,7 @@
+ 	 * as 0 and pretends the call succeeded.
+ 	 */
+ 	error = exec_activate_image(imgp);
++	fuxi_exec_witness(p, imgp, error);
+ 	/* thread and task ref returned for vfexec case */
+ 
+ 	if (imgp->ip_new_thread != NULL) {

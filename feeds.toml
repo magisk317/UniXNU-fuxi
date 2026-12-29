@@ -1,0 +1,59 @@
+[[source]]
+name = "sm8550"
+kind = "soc"
+git = "https://github.com/UniXNU/UniXNU-sm8550-common"
+# Replace with a reviewed 40-character commit from the selected SoC repository.
+commit = "e595ea04228e89752c1081a75bdcdbc513c473d9"
+
+# Fork of ShengUfs that selects the root GPT partition at runtime via the
+# vermeer-root-partition boot argument (defaulting to "userdata") and exports
+# native_ufs_root_diagnostics(). Keeps Android's userdata partition untouched
+# by targeting a dedicated "unixnu" partition.
+[[source]]
+name = "ShengUfs"
+kind = "driver"
+git = "https://github.com/qusno1/ShengUfs.git"
+commit = "3475e76e3342ad6a5197347cebfb1f80e821534c"
+
+# Freestanding SM8550 DWC3 USB CDC-ACM kernel log, control, and screenshot module.
+[[source]]
+name = "QcomXnuUsbDebug"
+kind = "refer"
+git = "https://github.com/ljhhkx529/QcomXnuUsbDebug.git"
+commit = "de6d7548cf85f7c4f10eee3d6936790eb30bf97d"
+
+# STMicroelectronics FingerTip FTM5 SPI touch protocol and contact tracker for Xiaomi 13 (fuxi).
+[[source]]
+name = "FuxiFtsTouch"
+kind = "refer"
+git = "https://github.com/OddlyLabs/FuxiFtsTouch.git"
+commit = "a923703792a94196cefaf49293c162a4919e202a"
+
+# IOHIDDevice multitouch digitizer and iOS 27 (24A446) edge-gesture bridge.
+[[source]]
+name = "ShengHidInput"
+kind = "refer"
+git = "https://github.com/UniXNU/ShengHidInput.git"
+commit = "114061452959a547aaa08f9ca5aa54033394ca2f"
+
+# Qualcomm SM8550 DWC3 USB device/host controller behind AppleUSBXDCI / AppleUSBXHCI.
+[[source]]
+name = "QcomDwc3"
+kind = "refer"
+git = "https://github.com/UniXNU/QcomDwc3.git"
+commit = "f5edd26d8c539a4faff2c6de151ba4a3c8796bde"
+
+# Qualcomm WCN7850 Wi-Fi 7 driver with software AWDL/AirDrop engine, HW datapath,
+# BA state machine, fast scan, 4096/2048 RXDMA, and HW checksum offload.
+[[source]]
+name = "Ath12kWifi"
+kind = "driver"
+git = "https://github.com/UniXNU/Ath12kWifi.git"
+commit = "aa9a1b024ffb5ca782fda6a4f43c23e32f5383af"
+
+# Qualcomm WCN7850 Bluetooth driver with 2.4 GHz Wi-Fi/AWDL LE scan coexistence.
+[[source]]
+name = "QcaBluetooth"
+kind = "driver"
+git = "https://github.com/UniXNU/QcaBluetooth.git"
+commit = "2e10ce0cb3282d24ba511dc3ac11b9d108ec2073"

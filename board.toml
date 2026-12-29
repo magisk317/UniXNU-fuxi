@@ -1,0 +1,494 @@
+schema_version = 2
+
+[board]
+example = false
+name = "fuxi"
+soc = "SM8550"
+soc_source = "sm8550"
+os_profile = "ios-27.3.1-24C101-v57ap"
+description = "Xiaomi 13 (fuxi) SM8550 bring-up"
+kit = "fuxi"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "Adreno740", "AdrenoMetal", "AirNir", "QcomGeniSpi", "Ath12kWifi", "QcaBluetooth"]
+
+[kernel]
+defconfig = "fuxi_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-libpthread-kernel.py",
+  "component:ShengUfs",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+  "device:scripts/fetch-sheng-dts.py",
+  "fetch-adreno-inputs.py",
+  "device:scripts/prepare-fuxi-gmu.py",
+  "device:scripts/prepare-fuxi-gpu-smmu.py",
+  "device:scripts/prepare-fuxi-gmu-votes.py",
+  "component:Adreno740",
+  "device:scripts/build-fuxi-adreno740-kits.py",
+  "device:scripts/build-fuxi-adreno740-accelerator.py",
+  "device:scripts/build-fuxi-usb-debug.py",
+  "device:scripts/build-fuxi-touch-hid-27.py",
+  "device:scripts/build-fuxi-usb-27.py",
+  "device:scripts/build-fuxi-legacy-display-27.py",
+]
+
+# The packaging script selects the defconfig of each OS profile from [package.defconfig].
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8550.config", "os:configs/ios.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu-12377/series", "os:patches/xnu/series", "device:patches/xnu/series"]
+
+[device_tree]
+source = "device:dts/fuxi.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# Scripts that run before the firmware build, with UNIXNU_UEFI (the firmware checkout) and
+# UNIXNU_DEVICE (this repository) in the environment: fetch the official firmware archive, extract
+# the inputs, generate the package binaries, build the firmware device tree, check the memory map.
+# preflight = ["scripts/download-example-firmware.py", "scripts/extract-example-firmware.py --delete-archive", "scripts/check-example-firmware.py"]
+
+# The official fastboot archive the firmware inputs come from: downloaded with concurrent HTTP
+# ranges, streamed, only the named inputs retained, the archive itself deleted after extraction.
+# No extracted firmware lives in a repository.
+# ["firmware"."image"]
+# "url" = "https://cdn.example.com/vendor/device_images_1.0.0.tgz"
+# "sha256" = "0000000000000000000000000000000000000000000000000000000000000000"
+# "md5" = "00000000000000000000000000000000"
+# "bytes" = 0
+
+# Board UEFI configuration and paths.
+config = "fuxi"
+dsc = "Platforms/Xiaomi/fuxiPkg/fuxi.dsc"
+fd = "Build/fuxiPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+patches = [
+  "Resources/MuPatches/AsmMacroLib.patch",
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch",
+]
+# 01-entry-poc-clean.patch absorbed upstream: pinned DarwinBoot e27fa7b07080
+# IS upstream fix #15 "clean DarwinEnter instructions to PoC before disabling
+# MMU/caches" (verified: git apply --check -R passes at that revision).
+# Patch file retained unreferenced for the era record.
+darwinboot_patches = []
+packages = [
+  "{uefi}/Platforms/Xiaomi",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+]
+
+[bootimg]
+# Xiaomi 13 ABL preserves vendor_boot's ramdisk; place the FAT payload volume right after FD
+# inside the in-place Android v4 kernel image so FuxiPayloadRamDiskDxe mounts it for UniXNU.
+payload = "image"
+shim = "Platforms/Xiaomi/fuxiPkg/Tools/InPlace.S"
+
+[firmware.defines]
+DEVICE_MODEL = "0"
+FUXI_VENDOR_HW = "0"
+USE_CUSTOM_DISPLAY_DRIVER = "0"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+
+[payload]
+volume = "FUXIESP"
+size_mib = 185
+loader = "firmware"
+title = "iOS 27.3.1"
+tag = "iOS"
+# Official posture (owner ruling 2026-12-27, supersedes the AJ-era arm):
+# timeout = 0 boots the default entry (entry #1, iOS 27.3.1) the moment the
+# menu draws - the countdown leg is OFF for the official image. An ABSENT key
+# is NOT off: payload.py defaults it to 3 (a 3 s stall; Menu.c Timeout*1000).
+# timeout_action stays absent so the timer never auto-boots fastboot. The
+# mechanism remains in the loader (core fd99501+c099dd7) as a BENCH-DIAGNOSTIC
+# knob only: for unattended bench runs raise e.g. `timeout = 10000` +
+# `timeout_action = "fastboot"` under [payload] in a throwaway build.
+timeout = 0
+panic_screen = true
+# a53 autopsy (continuation-66): the C101 IOMobileFramebufferLegacy swap-validation
+# caller escalates a geometry reject to a fatal `IOMFB: swap rejected @...cpp:2792`
+# panic once its escalation flag byte ([x24+0x2399] bit0) is armed (tbnz w8,#0,+76
+# branches into the :2792 report thunk). era/A446 binaries have no such gate and
+# returned the reject softly (chronic reason-3 face; desktop stayed reachable). NOP the
+# branch to restore era semantics; the swap-storm breaker stays the controlled fallback.
+# Context = the 5-instruction flag-gate window (mov w8,#9113 / add x8,x24,x8 / ldrb /
+# ldr w21,[sp,#52] / tbnz), unique in kernel-sw-a1.macho __TEXT_EXEC (verified
+# 2026-12-29). Word hex = FILE (little-endian) bytes: NOP 0xd503201f is 1f2003d5.
+# 2026-12-29); re-anchor the pattern whenever the IOMFB binary generation moves.
+kernel_word_fixups = [
+  "287384520803088b08014039f53740b968020037:1f2003d5",
+]
+text_fixups = [
+  # V57AP (iPhone 17) QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:]
+  # (VA 0x18456f058, dyld_shared_cache_arm64e.01+0x416f058): change b.ne +0x44 (21020054) to
+  # unconditional b +0x44 (11000014) so SpringBoard skips Apple Exclave/SIL indicator-name
+  # validation instead of raising CASecureIndicatorLayerInvalidName.
+  "dyld_shared_cache_arm64e.01,416f058,21020054,11000014",
+  # V57AP (iPhone 17) UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:]
+  # (VA 0x18508e65c, dyld_shared_cache_arm64e.01+0x4c8e65c): change tbnz w23, #0, +0x20 (17010037)
+  # to unconditional b +0x20 (08000014) so querying dictation language state never triggers
+  # recursive write-on-read kbd preference broadcasts.
+  "dyld_shared_cache_arm64e.01,4c8e65c,17010037,08000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController init]
+  # (VA 0x184b02038, dyld_shared_cache_arm64e.01+0x4702038): change cbz w0, +0x258 (c0120034)
+  # to unconditional b +0x258 (96000014) to take Apple's existing !isDictationAvailable early
+  # return-nil path (avoids spawning _UIDictationTelephonyMonitor against disabled CommCenter,
+  # localspeechrecognition/AFDictationConnection, and the UIKeyboardDictationAvailabilityDidChangeNotification
+  # storm that locks SpringBoard/Spotlight/Preferences/SearchBar main threads when the keyboard opens).
+  "dyld_shared_cache_arm64e.01,4702038,c0120034,96000014",
+  # V57AP (iPhone 17) UIKitCore -[UIDictationController postNotificationName:userInfo:]
+  # (VA 0x1850191dc, dyld_shared_cache_arm64e.01+0x4c191dc): change tbnz w0, #0, +0x68 (40030037)
+  # to tbnz w0, #0, +0x260 (00130037) so UIKeyboardDictationAvailabilityDidChangeNotification
+  # returns cleanly instead of re-entering UISystemKeyboardDockController/_UISearchBarVisualProviderIOS.
+  "dyld_shared_cache_arm64e.01,4c191dc,40030037,00130037",
+  # V57AP (iPhone 17, 24A446, AID8023) VirtualAudio built-in speaker route bypasses:
+  # Xiaomi 13 has no Apple closed-loop AOP/Thiele-Small speaker protection, so skip the
+  # "HAL Speaker Protection is missing" failures in Playback (0x1460b4 tbz w19 -> nop),
+  # PlaybackAndRecord (0x10e468 tbz w9 -> nop, plus volume-mode 0x10e6e4 tbnz x0,#32 -> b +0xc0),
+  # and Broadcast (0x35ae74 tbz w0 -> nop), plus the Device_Speaker_Aspen speaker-protection
+  # audit terminate guard (0x173350 cbnz -> nop) and Playback's kHardwareOnlyReadOnly
+  # volume-mode precondition check (0x1464e0 b.ne -> nop).
+  "VirtualAudio,1460b4,73170036,1f2003d5",
+  "VirtualAudio,10e468,49140036,1f2003d5",
+  "VirtualAudio,10e6e4,000600b7,30000014",
+  "VirtualAudio,35ae74,c0010036,1f2003d5",
+  "VirtualAudio,173350,801d0035,1f2003d5",
+  "VirtualAudio,1464e0,81870054,1f2003d5",
+  # V57AP (24A446, AID8023) VirtualAudio IsVirtualized() fix:
+  # 0x31caac (bl MGCopyAnswer("IsVirtualDevice") -> mov x0, #0): with vmm-present=1, IsVirtualized()
+  # otherwise hijacks GetProductID() to virtual pid=195 ("v101") instead of real V57AP pid=8023,
+  # causing RoutingManager::RoutingManager to skip AID8023/VAD/graph_configurations.plist and throw.
+  # TapStreamPolicy (0x449284) is left at Apple's native V57AP value (0 = enabled) now that
+  # ShengAudio.driver's Speaker exposes Telemetry (idx 0) + Tap (idx 1, 'taps'=1) input streams.
+  "VirtualAudio,31caac,f80a0994,000080d2",
+  # V57AP (24A446) nearbyd non-UWB surrogate mode (sub_1002af4f4, 0x2af500 b.ne +0x10 -> nop):
+  # SM8550 has no Apple U2/Rose UWB hardware; force supportsUWB=0 so nearbyd instantiates Apple's
+  # native RoseServiceProviderSurrogate and runs BLE proximity estimation for AirPods popups.
+  "nearbyd,2af500,81000054,1f2003d5",
+  # V57AP (24A446) sharingd AirPodsProxNiAsSampleProvider=0 (0x279a8 in
+  # -[SDProximityController sender:_notifyBluetoothSample:withId:forType:] and 0xae4f8 in
+  # -[SDProximityController _runSession]: bl _os_feature_enabled_impl -> mov w0, #0):
+  # SM8550 has no Apple AOP (AONSense.isAvailable=false), so use Apple's native non-AOP path
+  # where sharingd forwards AirPods BLE samples directly to nearbyd's NINearbyUpdatesEngine.
+  "sharingd,279a8,09501a94,00008052",
+  "sharingd,ae4f8,35351894,00008052",
+  # V57AP (24A446) HeadphoneProxService videoView(.intro) player-leak fix during pairing:
+  # HeadphonePresenter.makeAssets (0x10010bf08) caches batteryVideoView for battery popups, but
+  # creates a fresh ProductKit.HeadphonePairing2.Assets.videoView(.intro) on every BLE-driven
+  # updateCurrentCard() (0x1000f7fe0 -> makeViewModel 0x100101818 -> makeAssets), while
+  # HeadphoneConnectViewController.update(viewModel) drops old players without stop() — spawning
+  # 262+ AVQueuePlayers in 12s, saturating videocodecd/mediaplaybackd, and hitting XNU's 512
+  # workqueue thread cap (UI hang). Zero-init unused struct padding byte self+0x52 in
+  # HeadphonePresenter.init (0xf8238), repurpose updateCurrentCard()'s main-queue precondition
+  # assert block (0xf8040..0xf806c) to bracket makeViewModel (0xf8198) with self+0x52=1/0, and
+  # skip redundant videoView(.intro) creation in makeAssets (0x10eff0) during card updates while
+  # keeping initial card creation and assets.features intact.
+  "HeadphoneProxService,f8238,88a20079,885200b9",
+  "HeadphoneProxService,f8040,000080d213830094f60300aae90300aa,3b00001429008052a94a0139f3250094",
+  "HeadphoneProxService,f8050,288d5ff8f00308aaf10309aaf1c7e5f2,bf4a01395200001474840bb4a82308d1",
+  "HeadphoneProxService,f8060,301ac1daf10310aaf147c1da1f0211eb,080150f808494139e8830b35e25b0014",
+  "HeadphoneProxService,f8198,a0250094,abffff17",
+  "HeadphoneProxService,10eff0,b40700b4,1aa4ff17",
+]
+kernel_args = [
+  # fuxi(103) freeze (owner ruling): 30 settled boot args are baked into the
+  # consuming code (package probes, fuxi + xnu-12377 patches, ArmCpu and the
+  # legacy-display script). The command line keeps debug legs, recovery legs
+  # and tuning knobs only. Explicit boot args still override every frozen
+  # default (all 30 sites parse the command line after the baked init).
+  "debug=0x14e",
+  "use_contiguous_hint=0",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  # edge-prime-cpu=7 dropped: matches TUNABLE default in fuxi-edge-prime-cpu.patch, keeping usb_debug cmdline < 1000 B
+  "jetsam-min-mb=256",
+  "native-ufs-root=1",
+  "vermeer-root-partition=unixnu",
+  "data-persist=2",
+  # era alignment (goal#2): era board carries log-reserve=320 since the ax6 cure
+  # (R149 margin 56,626 blocks). Without it the default 1024 MiB reserve pushes the
+  # persist store window below the root image end -> "persistent store refused:
+  # overlaps the root image" -> disk2 never ready -> write-refuser APFS flood +
+  # "Failed to open swap file 30" (a9 census 2026-12-28).
+  "log-reserve=320",
+  # era alignment (goal#2): the switchover bake FUXI_HWDT_SECS_BAKE=20 arms the
+  # Gunyah bite every boot (a9 proof: "Gunyah watchdog armed ... bite after 20 s"
+  # at line 946 with no such arg). The era daily line carries fuxi-hwdt=0: owner
+  # ruling says panic-on-panel is the terminal state, no auto fastboot (continuation33
+  # ax5); ctl REBOOT-FASTBOOT already owns recovery on this lineage. secs<5 returns
+  # before arming, so the stall-watch/panic-bite path is off too.
+  "fuxi-hwdt=0",
+  "-apfs_shared_datavolume",
+  "vm_compressor=2",
+  "offline-key-events=1",
+  "gpu-power=9",
+  "fb-gpu=1",
+  "fb-bgra=1",
+  "dpu=2",
+  "dpu-scanout=2",
+  # "usb=1",  # swapped out for the QUD debug console boot (single DWC3 owner); restore when usbmux is wanted (run9 boot.img kept as boot.img.run9)
+  "qcom-usb-debug=1",
+  # fuxi(100): with knife-99 enumerating QUD on cold boots (t104/t105),
+  # the knife-72 trade flips back: the control handle is now reachable,
+  # so qcom-usb-ctl=1 returns. fuxi(102): fuxi-sbu=1 returns TOO - t106
+  # proved knife-100's swap killed BOTH uart legs (lazy SBU SE mapping is
+  # gated on fuxi-sbu: BootProcessProbe.c:1245 -> state 2 without it, so
+  # the uart mirror AND the FXRB RX consumer both starve). Owner ruling:
+  # all legs installed. Bluetooth pays the bytes: -12 +11, joined 999.
+  "qcom-usb-ctl=1",
+  "fuxi-sbu=1",
+  "fuxi-touch=4",
+  "buttons=1",
+  "stall-exit=1",
+  "probe-fleet=1",   # ax10: replay era leg-fleet launch when the legacy display never published
+  "wifi=5",
+  "thermal=1",
+  # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
+  "cpufreq=4",
+  "cpufreq-boost=1",
+  "thid_should_crash=0",
+  # a58: jailbreak-equivalent switch (org fuxi parity, org/main kernel_args).
+  # Gates fuxi-appsync-user-trust.patch (boot-lifetime user-app CDHash trust =
+  # TrollStore-class persistent provisioning for ad-hoc re-signed ipas) and
+  # fuxi-appsync-runtime.patch (bind-mount of the appsync/* addon binaries that
+  # already ride in the gpuaddon container since the a48 generation lift).
+  # Deliberately NO [payload.runtime] appsync flag: our addon is the pinned
+  # prebuilt asset, not the core-side source build (see build-sw-pairing.sh).
+  "appsync=1",
+  # a59: retire OUR fuxi-appleid-compat-inject leg (libFuxiAppleID.dylib +
+  # FUXI_P_LCOMPAT AMFI-flag path). Superseded by the org AppleAuthStore pair
+  # (fuxi-apple-auth-store-{mount,inject}.patch), whose inject leg is
+  # default-ON and injects libunixnu_apple_auth_store.dylib instead. Patch
+  # stays in the series (removal = whole-chain re-anchor); this arg flips the
+  # setter gate at its first PE_parse_boot_argn("fuxi-no-appleid-fix").
+  "fuxi-no-appleid-fix=1",
+]
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
+
+# iOS 27.3.1 (24C101) text-fixup overrides (AL re-anchor sweep, 2026-12-27).
+# Merge semantics (UniXNU scripts/unixnu/profiles.py): merge() replaces lists
+# wholesale, so this list shadows [payload].text_fixups for THIS profile only;
+# 24A446 keeps the base list byte-identical. Every entry below is byte-verified
+# at its file offset against the sha-verified 24C101 fuel DMGs. The four DSC
+# functions are instruction-identical to 24A446 (same instruction counts; only
+# adrp/ldr/bl literals moved), so each exact old-bytes match pins the same
+# branch displacement.
+#
+# Re-anchored base anchors (A446 byte anchor dead in C101, semantics
+# preserved; provenance per entry): 10e6e4->1028b4 and 2af500->2bf3a4 (AL
+# 2026-12-27, receipts AL-TEXTFIXUPS-REANCHOR.md sec.3b/3c); 31caac->33472c,
+# 279a8->27a88 and ae4f8->aecbc (AU 2026-12-27, receipt AU-BUILDERS-AUDIT.md
+# sec.4: structural twins byte-for-byte in AL's disassembly windows, all six
+# words byte-verified on the sha-verified bins); HeadphoneProxService
+# f8238/f8040/f8050/f8060/f8198/10eff0 six-entry machine (AV 2026-12-27,
+# receipt AV-HPS-REANCHOR.md).
+#
+# HeadphoneProxService six-entry machine: re-anchored whole, not redesigned
+# (AV; the machine is pure pc-relative, so it transplants with anchors
+# re-derived). Bracket function +0x254c (E15/E17/E18 deltas agree), call site
+# +0x254c (unique bl->makeViewModel inside the function; AL's interim note
+# "makeViewModel +0xF44C" refuted: its candidate addresses decode to unrelated
+# code and 0x10c50a0 is past the binary end), makeViewModel 0x101818->0x104044
+# (self-proving: bl target at the true twin), makeAssets +0x2850, cbz->G
+# distance preserved (delta 0). Every old string below is 24C101's own byte
+# window at the new offset; AL's E16 sixteen-byte window missed only because
+# the accessor bl displacement moved (word1 13830094->84840094). All windows
+# from function prologue through call site, skip continuation and the gate
+# region are identical up to branch displacements and data-reference
+# immediates (zero structural changes); the mov x21,x20 / mov x20,x21 /
+# add x0,x21,#0x38 liveness words and the x28-slot #0x208 census triple are
+# byte-identical. The runtime applier (native-text-fixup.patch) byte-matches
+# before writing: a wrong anchor is a safe no-op, never corruption. Boot
+# confirmation = six text-fixup applied lines for HeadphoneProxService.
+[os_overrides."ios-27.3.1-24C101-v57ap".payload]
+text_fixups = [
+  # QuartzCore -[CASecureIndicatorLayer _copyRenderLayer:layerFlags:commitFlags:] b.ne->b
+  # (was .01+0x416f058; 24C101 VA 0x18449671c)
+  "dyld_shared_cache_arm64e.01,409671c,21020054,11000014",
+  # UIKitCore -[UIKeyboardInputModeController isDictationLanguageEnabled:] tbnz->b
+  # (was .01+0x4c8e65c; 24C101 VA 0x184fccf20)
+  "dyld_shared_cache_arm64e.01,4bccf20,17010037,08000014",
+  # UIKitCore -[UIDictationController init] cbz->b (early dictation-unavailable return)
+  # (was .01+0x4702038; 24C101 VA 0x184a425d0)
+  "dyld_shared_cache_arm64e.01,46425d0,c0120034,96000014",
+  # UIKitCore -[UIDictationController postNotificationName:userInfo:] tbnz +0x68->+0x260
+  # (was .01+0x4c191dc; 24C101 VA 0x184f570ac)
+  "dyld_shared_cache_arm64e.01,4b570ac,40030037,00130037",
+  # VirtualAudio built-in speaker route bypasses (PlaybackAndRecord/Broadcast/
+  # Device_Speaker_Aspen/Playback; same instructions + unique 16-byte context)
+  "VirtualAudio,13a39c,73170036,1f2003d5",
+  "VirtualAudio,102638,49140036,1f2003d5",
+  # VirtualAudio volume-mode gate (same check the base entry documents at
+  # 0x10e6e4): tbnz x0,#0x20 (+0xc0) -> unconditional b to same target; the
+  # word is unique in the file and the block context is byte-identical
+  "VirtualAudio,1028b4,000600b7,30000014",
+  "VirtualAudio,372ccc,c0010036,1f2003d5",
+  "VirtualAudio,166e78,801d0035,1f2003d5",
+  "VirtualAudio,13a7c8,81870054,1f2003d5",
+  # nearbyd non-UWB surrogate mode (supportsUWB getter; base entry documents the
+  # 0x2af500 shape): b.ne +0x10 -> nop. The 12-member byte-getter families pair
+  # 1:1 by bss-slot arithmetic; init counterpart pinned by string anchors
+  # "#vision,Session failed with error: %@" + "Unable to power on Rose"
+  "nearbyd,2bf3a4,81000054,1f2003d5",
+  # VirtualAudio IsVirtualized bl _MGCopyAnswer("IsVirtualDevice") call site
+  # (base entry documents the 0x31caac shape): the function was recompiled, the
+  # call was re-encoded and moved. The answerer body is byte-identical between
+  # generations (caulk get_device_class + "VirtualAudio"/"iphone_usb_telephony"
+  # twin, the ONLY bl _MGCopyAnswer in the binary -- the other four MGCopyAnswer
+  # sites are _MGCopyAnswerWithError), so the sole plain-call displacement pins
+  # the same site: bl -> mov x0,#0 so cbz x0 is taken (IsVirtualized()==false,
+  # built-in speaker route allowed). (AU; base 0x31caac)
+  "VirtualAudio,33472c,eb1b0994,000080d2",
+  # sharingd AirPodsProxNiAsSampleProvider feature-flag gates (base entries
+  # document the 0x279a8/0xae4f8 shapes): bl __os_feature_enabled_impl stub
+  # displacements re-encoded between generations. Each site is pinned by the
+  # preceding "AirPodsProxNiAsSampleProvider" string add x1 (unique in the
+  # binary) and the surrounding function; bl -> mov w0,#0 forces the flag off
+  # so consumers' cbz/tbz skip the NI-forwarding session setup. (AU)
+  "sharingd,27a88,59971a94,00008052",
+  "sharingd,aecbc,cc7a1894,00008052",
+  # HeadphoneProxService videoView(.intro) player-leak fix (base entries
+  # document the 0xf8238/0xf8040/... machine): ONE pc-relative trampoline
+  # machine; old strings are 24C101 bytes at the new anchors above, new words
+  # re-encoded for 24C101 distances (E19's b word encodes identically: the
+  # bracket<->callsite gap +0x158 is preserved). Evidence: AV-HPS-REANCHOR.md.
+  # Install all six or none. (AV)
+  "HeadphoneProxService,fa784,88a20079,885200b9",
+  "HeadphoneProxService,fa58c,000080d284840094f60300aae90300aa,3b00001429008052a94a0139ab260094",
+  "HeadphoneProxService,fa59c,288d5ff8f00308aaf10309aaf1c7e5f2,bf4a013952000014949c0bb4a82308d1",
+  "HeadphoneProxService,fa5ac,301ac1daf10310aaf147c1da1f0211eb,080150f808494139089c0b35a35c0014",
+  "HeadphoneProxService,fa6e4,58260094,abffff17",
+  "HeadphoneProxService,111840,b40700b4,59a3ff17",
+]
+
+[package]
+# The UniXNU checkout, relative to this repository: scripts/package.sh reads it.
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"ios-27.0.1-24A446-v57ap" = "fuxi_defconfig"
+"ios-27.3.1-24C101-v57ap" = "fuxi_defconfig"
+# A second OS profile of the same branch: only the values that differ, merged over the
+# board, with remove listing the dotted keys the board sets and this profile does not.
+# [os_overrides."ipados-26.5.2-23F84".kernel]
+# config_fragments = ["arch:configs/common.config", "os:configs/ios.config"]
+# [os_overrides."ipados-26.5.2-23F84"]
+# remove = ["payload.root_policies"]
+
+# Boot menu additions (knife-77 frozen copy, owner rulings 2026-12-25): the loader
+# shows each entry with its tag badge; the efi apps stage from apps/ (sources and
+# the COFF->PE32+ build recipe live next to them, built on a macOS build host).
+[[payload.extra_entries]]
+id = "hyperos"
+type = "efi"
+path = "Payloads/fuxi-hyperos.efi"
+title = "HyperOS"
+tag = "Android"
+confirm = "Switch the boot slot to the other Android and reboot now?"
+
+[[payload.extra_entries]]
+id = "fastboot"
+type = "efi"
+path = "Payloads/fuxi-boot-fastboot.efi"
+title = "Boot to fastboot"
+tag = "Fastboot"
+
+[[payload.extra_files]]
+src = "apps/fuxi-hyperos/fuxi-hyperos.efi"
+dst = "fuxi-hyperos.efi"
+
+[[payload.extra_files]]
+src = "apps/fuxi-boot-fastboot/fuxi-boot-fastboot.efi"
+dst = "fuxi-boot-fastboot.efi"
+
+[payload.install]
+title = "Install and boot"
+confirm = "ERASE all iOS user data and install again?"
+confirm_titles = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"]
+confirm_args = ["data-reset=1", "data-reset=2"]
+
+[payload.adt]
+# Supply the board's identity seed through --unique-chip-id.
+unique_chip_id = "required"
+owned_memory_size = 0x200000000
+packed_data_ramdisk = true
+persistent_data = true
+
+[userdata]
+# Dedicated 97.70 GiB "unixnu" GPT partition (LUN 0, 4096-byte LBAs) carved at
+# the tail of this 256 GB Xiaomi 13 (fuxi) for 15.37 GiB read-only root + 81
+# GiB persistent APFS Data (window max: 97.70 - 15.37 - 1 GiB log - 4 MiB guard) + 1 GiB log reserve, keeping the Android userdata
+# partition (sda32, 3110976..35878975, 125 GiB) separate. Entry array was
+# expanded 32->128 on device; both GPT copies rewritten (fuxi-tools/gpt-out).
+first_lba = 35878976
+last_lba = 61489146
+lba_bytes = 4096
+
+[adt.root.string]
+"serial-number" = "LQPF2FPNR6"
+"mlb-serial-number" = "HPX244600QXFUXI17"
+"model-number" = "MG484"
+"region-info" = "LL/A"
+"regulatory-model-number" = "A3258"
+
+[adt.chosen.u32]
+# SM8550 has no Apple CTRR.
+kernel-ctrr-to-be-enabled = 0
+
+[adt.defaults.u32]
+# No Apple PMGR hardware exists on SM8550: let AMFI skip PMGRAON BPR latch via
+# kern.hv_vmm_present rather than panicking with "AMFI: No PMGR?", keep CPU sleep
+# disabled while suspend is unimplemented, and raise desiredvnodes above xsmall's
+# 1024 clip (66560 caps wired vnodes at ~260 MiB on 8 GiB RAM while preventing vnode jetsam).
+vmm-present = 1
+sleep-disabled = 1
+"kern.maxvnodes" = 66560
+
+[adt.product.string]
+model = "V57AP"
+"artwork-display-gamut" = "sRGB"
+
+[adt.product.u32]
+"thin-bezel" = 1
+# Match real iPhone 17 V57AP native 1206x2622 @3x (402x874 pt, subtype 2622) so FrontBoard/UIKit
+# runs all third-party apps full-screen without Classic Mode letterboxing; SM8550 DPU VIG0 QSEED4
+# hardware-downscales 1206x2622 -> 1080x2400 at zero CPU/GPU overhead.
+"artwork-device-subtype" = 2622
+# Match real V57AP DeviceTree.v57ap.im4p /product traits so Settings -> Accessibility -> Touch exposes
+# Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
+"ui-reachability" = 1
+"ui-pip" = 1
+
+[adt.product.bytes]
+# Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt!0x1af9f3c30
+# (oPeik/9e8lQWMszEjbPzng -> DisplayCornerRadius): 8-byte LE { uint32 numerator, uint32 denominator }.
+# Stock V57AP (iPhone 17) is 62/1 (0x3e, 0x01) = 62 pt, which exposes black corner triangles during
+# SpringBoard app-launch/switcher transitions on Xiaomi 13's smaller ~92 px physical bezel.
+# Setting 24/1 (24.0 pt = 72 px @3x) natively in DeviceTree aligns MobileGestalt, SpringBoard,
+# FrontBoard, and UIKit from boot second 0 before any process or GPU plugin loads.
+"display-corner-radius" = "1800000001000000"
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+"button-names" = ["hold", "voldown", "volup"]
+
+[adt.buttons.u32]
+"home-button-type" = 2

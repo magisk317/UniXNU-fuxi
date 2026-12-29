@@ -1,0 +1,57 @@
+The console tee filter (fuxi-tee-filter.patch) carries the t125-era name table: SpringBoard, backboardd,
+amsengagementd. On the golden corner the recurring userland chatter is the provisioning family instead
+(xnu-usb-LH1-final.log counts): mobileactivationd 490, locationd 392, mobileassetd 297, appstored 139,
+cameracaptured 125, weatherd 88, itunesstored 84, itunescloudd 73, storekitd 60, accountsd 49,
+amsaccountsd 40, audiomxd 34, assetsd 31, jetpackassetd 30, appleaccountd 25, familycircled 22, budd 22,
+akd 19. Every family is a ROUND-18/19/20-classified payload-provisioning or environment gap with no
+kernel lever (the MobileAsset changing-roster adjudication and the camera CLOSED verdict are the named
+cases). This extends the table. A rule still drops only lines starting "FXLOG <ts> <name>[pid]" that
+carry no veto substring, so crash, service-death and signal phrasing can never be filtered, and kernel
+printfs (every [fuxi-*] instrument, the gnss ladder, the storage tripwires, the TEE census itself) never
+reach kmoutput at all. locationd is added together with vetoes matching the battery line stream shape
+(msg=adapter details space form + adapterDescription companion key) and, per
+ROUND-21 attribution, fuxi-metal-refuse (boot-constant GPU refusal tripwire,
+owner cameracaptured, a droplist2 collateral). Requires fuxi-tee-filter.patch.
+
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -86,6 +86,28 @@
+ 	{ "SpringBoard",       0, 0 },
+ 	{ "backboardd",        0, 0 },
+ 	{ "amsengagementd",    0, 0 },
++	/* fuxi(LH2): golden-corner extension. Every name is a verdict-classified
++	 * provisioning/environment chatter head with its LH1 before-count in the
++	 * header above; the veto list below still guards crash and signal phrasing,
++	 * and instruments never reach this filter at all. */
++	{ "mobileactivationd",0, 0 },
++	{ "locationd",        0, 0 },
++	{ "mobileassetd",     0, 0 },
++	{ "cameracaptured",   0, 0 },
++	{ "weatherd",         0, 0 },
++	{ "appstored",        0, 0 },
++	{ "itunesstored",     0, 0 },
++	{ "itunescloudd",     0, 0 },
++	{ "storekitd",        0, 0 },
++	{ "accountsd",        0, 0 },
++	{ "amsaccountsd",     0, 0 },
++	{ "appleaccountd",    0, 0 },
++	{ "assetsd",          0, 0 },
++	{ "jetpackassetd",    0, 0 },
++	{ "familycircled",    0, 0 },
++	{ "budd",             0, 0 },
++	{ "akd",              0, 0 },
++	{ "audiomxd",         0, 0 },
+ };
+ 
+ /* substring veto: ANY hit anywhere in the line forbids dropping it.
+@@ -96,3 +96,10 @@
+ 	"exited with abnormal", "termination reason", "exiting with signal",
+ 	"SIGKILL", "SIGSEGV", "SIGABRT", "watchdog",
++	/* fuxi(LH3): ROUND-21 veto-defect repair. The LH2 hyphen literal could
++	 * never match the stream shape (msg=adapter details space form, or the
++	 * adapterDescription key), so locationd battery telemetry was dropped
++	 * unopposed. Space form + companion key. metal-refuse (the camera-path
++	 * GPU refusal tripwire, 1x boot-constant in every baseline, owner
++	 * cameracaptured) is protected from this same table likewise. */
++	"adapter details", "adapterDescription", "fuxi-metal-refuse",
+ };

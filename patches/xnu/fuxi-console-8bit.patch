@@ -1,0 +1,28 @@
+--- a/bsd/dev/arm/km.c
++++ b/bsd/dev/arm/km.c
+@@ -338,7 +338,6 @@
+ kmoutput(struct tty * tp)
+ {
+ 	unsigned char   buf[80];        /* buffer; limits output per call */
+-	unsigned char   *cp;
+ 	int     cc = -1;
+ 
+ 	/* While there is data available to be output... */
+@@ -354,10 +353,13 @@
+ 		cc = min(cc, sizeof(buf));
+ 		/* copy the output queue contents to the buffer */
+ 		(void) q_to_b(&tp->t_outq, buf, cc);
+-		for (cp = buf; cp < &buf[cc]; cp++) {
+-			/* output the buffer one charatcer at a time */
+-			*cp = *cp & 0x7f;
+-		}
++		/* fuxi(120): NO 7-bit strip here.  The old `*cp = *cp & 0x7f`
++		 * ran BEFORE the osfmk console tee (fuxi-qcom-usb-debug.patch
++		 * hooks console_write), so every bit7-set byte of userland
++		 * log lines (UTF-8 FXLOG bodies) reached the QUD capture
++		 * already masked.  The tee, the QUD backlog ring and DWC3 are
++		 * 8-bit clean; pass the raw bytes through.  (The typo
++		 * "charatcer" in the deleted comment was Apple's.) */
+ 		if (cc > 1) {
+ 			console_write((char *)buf, cc);
+ 		} else {

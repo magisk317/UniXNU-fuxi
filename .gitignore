@@ -1,0 +1,15 @@
+/local.toml
+/build/
+/out/
+__pycache__/
+package/fuxi_bid.h
+
+# Private keys: content-shaped guard, no directory rule covers these
+*.pem
+*.key
+
+# Dot entries: ignored by default, whitelist what the repository tracks.
+# Keeps local session dirs (.build-logs and friends) out of accidental adds.
+.*
+!.gitignore
+!.gitkeep

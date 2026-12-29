@@ -1,0 +1,10 @@
+# OS patch paths for xnu-12377.121.6, one per line in application order.
+# No Darwin 26 XNU source is published yet; 24A446 runs on xnu-12377 with the Darwin 26 system calls and KPIs added.
+arch:../../../patches/xnu-12377/zzz-boot-progress.patch
+arch:../../../patches/xnu-12377/darwin26-syscalls.patch
+arch:../../../patches/xnu-12377/darwin26-kpi.patch
+arch:../../../patches/xnu-12377/darwin26-launch-constraint-kpi.patch
+arch:../../../patches/xnu-12377/darwin26-shared-region.patch
+# Carry-over from ios-27.0.1-24A446-v57ap (same public-source axis xnu-12377.121.6).
+# TODO(27.3.1-adapt seat): confirm these four still apply to the 24C101 re-anchor
+# work on feat/ios-27.3.1-adapt before the first 24C101 build.
