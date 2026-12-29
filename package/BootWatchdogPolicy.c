@@ -9,6 +9,13 @@
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <pexpert/pexpert.h>
+/* a72 (R245): seed-tree creation through the VFS KPI (see fuxi_seed_tree_kpi). */
+#include <string.h>
+#include <sys/vnode.h>
+#include <sys/vnode_if.h>
+#include <sys/namei.h>
+#include <sys/vfs_context.h>
+#include <sys/attr.h>
 #include "fuxi_bid.h" // fuxi-bid: build identity, generated at build time (gitignored)
 
 // knife-165 (B1 import, owner-approved 2026-12-27): Gunyah hwdt round knobs. All-zero = code
@@ -55,6 +62,143 @@ static int sheng_boot_setup_reset(proc_t p, uint64_t scratch) {
   if (error && error != ENOENT) return error;
  }
  return 0;
+}
+
+// a69 (R242#1+#4): seed /private/var directory trees that no provisioning step ever creates on
+// this machine. keybagd opens /private/var/keybags/systembag.kb every boot (ENOENT trio = the bag
+// never gets built = Data Protections globally dead) and the UnifiedAssetFramework locker path
+// under /private/var/MobileAsset is missing for the asset-set locks. mkdir chain tolerates EEXIST;
+// every directory gets a [fuxi-varseed] witness line; failures never reach the policy result.
+static int fuxi_seed_dir(proc_t p, uint64_t scratch, const char *path, int quiet) {
+ for (size_t i = 1;; i++) {
+  if (path[i] != '/' && path[i] != '\0') continue;
+  int error = copyout(path, scratch, i + 1);
+  if (error) { if (!quiet) printf("[fuxi-varseed] %s copyout rc=%d\n", path, error); return error; }
+  struct mkdir_args md = {.path = scratch, .mode = 0755};
+  int result = 0;
+  error = mkdir(p, &md, &result);
+  if (error && error != EEXIST) { if (!quiet) printf("[fuxi-varseed] %s rc=%d\n", path, error); return error; }
+  if (path[i] == '\0') { if (!quiet) printf("[fuxi-varseed] %s rc=0\n", path); return 0; }
+ }
+}
+static const char *const fuxi_seed_list[] = {
+ "/private/var/keybags",
+ "/private/var/MobileAsset/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.linguisticdata/shared_locks",
+};
+#define FUXI_SEED_N (int)(sizeof(fuxi_seed_list) / sizeof(fuxi_seed_list[0]))
+static void fuxi_seed_dirs(proc_t p, uint64_t scratch) {
+ for (int d = 0; d < FUXI_SEED_N; d++) fuxi_seed_dir(p, scratch, fuxi_seed_list[d], 0);
+}
+/* a72 (R245): the a71 syscall-path retry died EFAULT rc=14 — copyout needs a USERLAND scratch
+ * inside the saved proc and the tick thread has none. Create the seed trees straight through the
+ * VFS KPI instead: walk each path from root, vnode_lookupat each component, VNOP_MKDIR the
+ * missing ones from kernel context. Idiom mirrors bsd/vfs/vfs_xattr.c shadow-dir creation
+ * (VATTR_INIT/VNOP_MKDIR + EEXIST->VNOP_LOOKUP loser path). */
+/* a73 (R247): seed dirs must be WRITABLE by their runtime owner. kbd/mobileassetd run as
+ * mobile (uid 501, /private/etc/passwd); a72 created root-owned 0755 = kbd lock errors
+ * persisted (t=181 linguisticdata face). keybags: keybagd plist carries no UserName = root. */
+static int fuxi_seed_is_mobileasset(const char *path) {
+	const char *pre = "/private/var/MobileAsset";
+	const char *a = path, *b = pre;
+	while (*b) { if (*a++ != *b++) return 0; }
+	return 1;
+}
+static int fuxi_seed_mkdir_kpi(vnode_t dvp, char *leaf, uid_t uid, gid_t gid) {
+	struct componentname cn;
+	struct vnode_attr va;
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t np = NULLVP;
+	int error;
+	bzero(&cn, sizeof(cn));
+	cn.cn_nameiop = LOOKUP;
+	cn.cn_flags = ISLASTCN;
+	cn.cn_context = ctx;
+	cn.cn_pnbuf = leaf;
+	cn.cn_pnlen = (int)strlen(leaf) + 1;
+	cn.cn_nameptr = leaf;
+	cn.cn_namelen = (int)strlen(leaf);
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_uid, uid);
+	VATTR_SET(&va, va_gid, gid);
+	VATTR_SET(&va, va_mode, S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH);
+	VATTR_SET(&va, va_type, VDIR);
+	va.va_vaflags = VA_EXCLUSIVE;
+	error = VNOP_MKDIR(dvp, &np, &cn, &va, ctx);
+	if (error == EEXIST)
+		error = VNOP_LOOKUP(dvp, &np, &cn, ctx);
+	if (error == 0 && np != NULLVP)
+		vnode_put(np);
+	return error;
+}
+static int fuxi_seed_tree_kpi(const char *path) {
+	uid_t uid;
+	gid_t gid;
+	if (fuxi_seed_is_mobileasset(path)) {
+		uid = 501;
+		gid = 501;
+	} else {
+		uid = 0;
+		gid = 0;
+	}
+	char buf[256];
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t cur = NULLVP;
+	size_t i, len;
+	int error;
+	len = strlen(path);
+	if (path[0] != '/' || len == 0 || len >= sizeof(buf))
+		return EINVAL;
+	strlcpy(buf, path, sizeof(buf));
+	error = vnode_lookup("/", 0, &cur, ctx);
+	if (error)
+		return error;
+	i = 0;
+	while (i < len) {
+		vnode_t nxt = NULLVP;
+		char *slash;
+		while (i < len && buf[i] == '/')
+			i++;
+		if (i >= len)
+			break;
+		slash = strchr(&buf[i], '/');
+		if (slash == NULL)
+			slash = &buf[len];
+		*slash = '\0';
+		error = vnode_lookupat(&buf[i], VNODE_LOOKUP_NOFOLLOW, &nxt, ctx, cur);
+		if (error == ENOENT) {
+			error = fuxi_seed_mkdir_kpi(cur, &buf[i], uid, gid);
+			if (error == 0)
+				error = vnode_lookupat(&buf[i], VNODE_LOOKUP_NOFOLLOW, &nxt, ctx, cur);
+		}
+		*slash = '/';
+		if (error)
+			break;
+		vnode_put(cur);
+		cur = nxt;
+		i = (size_t)(slash - buf) + 1;
+	}
+	vnode_put(cur);
+	return error;
+}
+static int fuxi_seed_done[FUXI_SEED_N];
+static int fuxi_seed_last_err[FUXI_SEED_N] = { [0 ... FUXI_SEED_N - 1] = -1 }; /* a73: -1 sentinel forces first-attempt witness; a72 zero-init silently matched a real rc=0 */
+void fuxi_varseed_retry(void) {
+	static unsigned fuxi_seed_tries;
+	int d;
+	if (fuxi_seed_tries++ >= 40)
+		return;
+	for (d = 0; d < FUXI_SEED_N; d++) {
+		int error;
+		if (fuxi_seed_done[d])
+			continue;
+		error = fuxi_seed_tree_kpi(fuxi_seed_list[d]);
+		if (error == fuxi_seed_last_err[d])
+			continue;
+		printf("[fuxi-varseed] %s kretry rc=%d\n", fuxi_seed_list[d], error);
+		fuxi_seed_last_err[d] = error;
+		if (error == 0)
+			fuxi_seed_done[d] = 1;
+	}
 }
 
 static int append_job_state(const char **cursor, int disabled) {
@@ -113,6 +257,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   printf("[fuxi-launch-policy] setup flags reset failed: %d\n", error);
   return error;
  }
+
+	fuxi_seed_dirs(p, scratch);
  if (!enabled && !jobs[0] && !enable_jobs[0] && !lite) {
   sheng_watchdog_policy_status = 0;
   return 0;

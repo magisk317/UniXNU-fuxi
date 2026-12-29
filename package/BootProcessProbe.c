@@ -1518,6 +1518,11 @@ void fuxi_stall_diag_tick(unsigned sec);
 void
 fuxi_stall_diag_tick(unsigned sec)
 {
+	/* fuxi(a71): deferred varseed retry — /private/var turns writable only when launchd
+	 * mounts Data; the bsd_init pass saw EROFS. Bounded + change-gated printing. */
+	extern void fuxi_varseed_retry(void);
+	if (sec >= 30)
+		fuxi_varseed_retry();
 	if (__atomic_exchange_n(&gSnapBusy, 1, __ATOMIC_ACQUIRE)) {
 		return;
 	}
