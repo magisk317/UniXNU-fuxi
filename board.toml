@@ -440,11 +440,26 @@ last_lba = 61489146
 lba_bytes = 4096
 
 [adt.root.string]
+# Real iPhone18,3/V57AP identity (DeviceTree.v57ap.im4p 24C101 verbatim): Apple userland reads the
+# first root compatible as the board name and MGGetProductType resolves the product table through it.
+model = "iPhone18,3"
+"target-type" = "V57"
+"target-sub-type" = "V57AP"
+compatible = "V57AP"
 "serial-number" = "LQPF2FPNR6"
 "mlb-serial-number" = "HPX244600QXFUXI17"
 "model-number" = "MG484"
 "region-info" = "LL/A"
 "regulatory-model-number" = "A3258"
+"device_type" = "bootrom"
+"manufacturer" = "Apple Inc."
+"secure-root-prefix" = "md"
+
+[adt.root.u32]
+"clock-frequency" = 0
+
+[adt.root.bytes]
+"platform-name" = "0000000000000000000000000000000000000000000000000000000000000000"
 
 [adt.chosen.u32]
 # SM8550 has no Apple CTRR.
@@ -461,7 +476,23 @@ sleep-disabled = 1
 
 [adt.product.string]
 model = "V57AP"
-"artwork-display-gamut" = "sRGB"
+# Board identity for libMobileGestalt product tables (real /product/unique-model).
+"unique-model" = "V57AP"
+"artwork-display-gamut" = "P3"
+"app-macho-architecture" = "arm64e"
+"artwork-dynamic-displaymode" = "0"
+"baseband-chipset" = "mav25"
+"chrome-identifier" = "com.apple.dt.devicekit.chrome.phone11"
+"compatible-app-variant" = "0"
+"compatible-device-fallback" = "iPhone17,1"
+"fdr-product-type" = "iPhone18,3"
+"framebuffer-identifier" = "4E5532ED-1470-47D1-BDF4-7AA90C26957A"
+"graphics-featureset-class" = "APPLE10"
+"graphics-featureset-fallbacks" = "APPLE9:APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0"
+"mobiledevice-min-ver" = "1853"
+"partition-style" = "iOS"
+"sub-product-type" = "iPhone18,3"
+"wifi-chipset" = "proxima"
 
 [adt.product.u32]
 "thin-bezel" = 1
@@ -473,8 +504,74 @@ model = "V57AP"
 # Reachability ("便捷访问") and SpringBoard enables the swipe-down gesture + Picture-in-Picture.
 "ui-reachability" = 1
 "ui-pip" = 1
+"RF-exposure-separation-distance" = 5
+"activation-protocol-version" = 2
+"alisha" = 1
+"allow-32bit-apps" = 1
+"assistant" = 1
+"bluetooth-le" = 1
+"bluetooth-lea2" = 1
+"bmu-board-id" = 13143
+"bmu-chip-id" = 58629
+"bmu-num-enabled" = 0
+"bmu-num-supported" = 0
+"bmu2-board-id" = 0
+"bmu2-chip-id" = 0
+"builtin-mics" = 4
+"car-integration" = 1
+"carplay-2" = 1
+"device-color-policy" = 0
+"device-perf-memory-class" = 8
+"dictation" = 1
+"display-mirroring" = 1
+"display-workgroup-interval" = 1
+"ephemeral-data-mode" = 0
+"exclaves-enabled" = 1
+"find-my" = 1
+"front-cam-rotation-isp" = 270
+"gps-capable" = 1
+"has-applelpm" = 1
+"has-boot-chime" = 1
+"has-exclaves" = 1
+"hearingaid-audio-equalization" = 1
+"hearingaid-low-energy-audio" = 1
+"hid-workgroup-interval" = 1
+"high-bandwidth-radio" = 1
+"hme-in-arkit" = 1
+"hme-refresh-rate" = 85
+"iap2-protocol-supported" = 1
+"island-notch-location" = 144
+"itunes-min-ver" = 721408
+"large-format-phone" = 0
+"location-reminders" = 1
+"lockdown-certtype" = 1
+"low-power-express" = 1
+"low-power-wallet-mode" = 1
+"nfc-express" = 1
+"offline-dictation" = 1
+"oled-display" = 1
+"personal-hotspot" = 1
+"ptp-large-files" = 1
+"public-key-accelerator" = 1
+"sandman-support" = 1
+"single-stage-boot" = 1
+"siri-gesture" = 1
+"supports-burnin-mitigation" = 1
+"supports-camera-button" = 1
+"supports-lotx" = 1
+"supports-personal-translator" = 1
+"supports-recoveryos" = 1
+"ucrt-enforced" = 1
+"udid-version" = 2
+"ui-background-quality" = 100
+"ui-weather-quality" = 100
+"watch-companion" = 1
 
 [adt.product.bytes]
+# MGGetProductType() looks this 20-byte id up in libMobileGestalt's product table; without it every
+# product-keyed lookup fails ("Failed to find key", "Could not get bluetooth address", the bluetoothd
+# null-model spin, and the sharingd SharingServices stall behind it). Verbatim from DeviceTree.v57ap.im4p.
+"product-id" = "17af4e7fd5db10aeff272d7e6f43e9e8cb96c1ad"
 # Native Apple DeviceTree /product/display-corner-radius read by libMobileGestalt!0x1af9f3c30
 # (oPeik/9e8lQWMszEjbPzng -> DisplayCornerRadius): 8-byte LE { uint32 numerator, uint32 denominator }.
 # Stock V57AP (iPhone 17) is 62/1 (0x3e, 0x01) = 62 pt, which exposes black corner triangles during
@@ -482,6 +579,20 @@ model = "V57AP"
 # Setting 24/1 (24.0 pt = 72 px @3x) natively in DeviceTree aligns MobileGestalt, SpringBoard,
 # FrontBoard, and UIKit from boot second 0 before any process or GPU plugin loads.
 "display-corner-radius" = "1800000001000000"
+"camera-button-location" = "6e280a00ac151600ea4e0d00d09b020010270000"
+"collision-sos" = ""
+"external-hdr" = ""
+"front-cam-offset-from-center" = "c5050100ad1c00007c150000e803000000000000"
+"rear-cam-offset-from-center" = "c7a90000595600008f090000e803000000000000"
+"ringer-button-location" = "64280a0084151600d6520400880d010010270000"
+"side-button-location" = "6e280a00ac15160087b8060036b3020010270000"
+"supports-avatars" = ""
+"supports-gray-dimming" = ""
+"supports-maps-optical-heading" = ""
+"supports-pearl-motion-detection" = ""
+"usb-c-smc-pwr" = ""
+"volume-down-button-location" = "64280a0084151600b6500800b0ad010010270000"
+"volume-up-button-location" = "64280a008415160006260600b0ad010010270000"
 
 [adt.buttons.string]
 compatible = "buttons"

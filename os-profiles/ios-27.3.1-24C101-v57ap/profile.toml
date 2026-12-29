@@ -96,6 +96,37 @@ amfi-only-platform-code = 1
 [adt.product.audio.u32]
 "acoustic-id" = 8023
 
+"enabledChannels" = 15
+"historyChannels" = 15
+"mic-trim-gains-key-cnt" = 2
+"speaker-thiele-small-key-cnt" = 1
+"speaker-trim-gains-key-cnt" = 1
+"stereo-sound-recording" = 1
+"supportedChannels" = 15
+"supports-advanced-vp-chatflavor" = 1
+"supports-always-listening" = 1
+"supports-audio-mix" = 1
+"supports-auto-mic-mode" = 1
+"supports-barge-in" = 1
+"supports-concurrent-hp-lp-mics" = 1
+"supports-mic-modes-telephony" = 1
+"supports-spatial-audio-capture" = 1
+"supports-spatial-facetime" = 1
+"use-case-struct-version" = 1
+"voiceTriggerChannels" = 1
+"wireless-splitter" = 1
+
+[adt.product.audio.bytes]
+"use-case-client-format" = "61646e7380bb000001000000000400000000000000000000000000000000000069726973803e00000200000000040000000000000000000000000000000000007374706c803e00000400000000040000000000000000000000000000000000006170657380bb00000200000000040000000000000000000000000000000000004f6b707380bb00000200000000100000000000000000000000000000000000007663657280bb0000010000000010000000000000000000000000000000000000"
+"use-case-dsp-in-format" = "646b746d80bb000004000000000400000000000000000000000000000000000061646e7380bb00000400000000040000000000000000000000000000000000006476707380bb000004000000000400000000000000000000000000000000000069726973803e00000400000000040000000000000000000000000000000000007374706c803e00000400000000040000000000000000000000000000000000004f6b707380bb00000200000000100000000000000000000000000000000000007663657280bb0000010000000010000000000000000000000000000000000000"
+
+[adt.product.audio.u64]
+"actuator-cpms-bgd_100ms" = 16419659973108
+"actuator-cpms-bgd_inst" = 32641751451350
+"speaker-cpms-bgd_100ms" = 18446744073709551615
+"speaker-cpms-bgd_1s" = 38663295599899
+"speaker-cpms-bgd_inst" = 18446744073709551615
+
 # /product/haptics so MobileGestalt answers DeviceSupportsHaptics=true and
 # CoreHaptics/VirtualAudio routes ringtones, UI feedback, and haptics to Actuator.
 [adt.product.haptics.u32]
@@ -108,13 +139,96 @@ amfi-only-platform-code = 1
 [adt.product.camera.u32]
 "auto-focus" = 1
 "camera-ui-version" = 2
-"front-max-video-fps-720p" = 30
-"front-max-video-fps-1080p" = 30
-"rear-max-video-fps-720p" = 30
-"rear-max-video-fps-1080p" = 30
-"rear-max-video-frame_rate" = 30
+"front-max-video-fps-720p" = 60
+"front-max-video-fps-1080p" = 60
+"rear-max-video-fps-720p" = 60
+"rear-max-video-fps-1080p" = 60
+"rear-max-video-frame_rate" = 60
 "video-cap" = 2
 "video-stills" = 1
+"aggregate-cam-photo-zoom" = 2000
+"aggregate-cam-video-zoom" = 1200
+"aggregate-camera" = 1
+"auto-low-light-video" = 1
+"camera-hdr-version" = 3
+"deferred-processing" = 1
+"flash" = 1
+"front-auto-focus" = 1
+"front-auto-hdr" = 1
+"front-burst" = 1
+"front-burst-image-duration" = 100
+"front-cam-superwide-capability" = 1
+"front-flash-capability" = 1
+"front-hdr" = 1
+"front-hdr-on" = 1
+"front-low-light-photo" = 1
+"front-max-burst-length" = 600
+"front-max-slomo-video-fps-1080p" = 120
+"front-max-slomo-video-fps-720p" = 120
+"front-max-video-fps-4k" = 60
+"front-max-video-zoom" = 1
+"front-slowmo" = 1
+"front-variable-frame-rate" = 1
+"live-effects" = 1
+"live-photo-auto" = 1
+"live-photo-capture" = 1
+"moment-capture" = 1
+"p3-color-space-video-recording" = 1
+"panorama" = 1
+"pearl-camera" = 1
+"photo-capture-on-touch-down" = 1
+"pipelined-stillimage-capability" = 1
+"portrait-lighting-strength" = 1
+"post-effects" = 1
+"rear-auto-hdr" = 1
+"rear-burst" = 1
+"rear-burst-image-duration" = 100
+"rear-cam-sup-wide-af-capability" = 1
+"rear-cam-superwide-capability" = 1
+"rear-hdr" = 1
+"rear-hdr-on" = 1
+"rear-low-light-photo" = 1
+"rear-max-burst-length" = 600
+"rear-max-slomo-video-fps-1080p" = 240
+"rear-max-slomo-video-fps-720p" = 240
+"rear-max-video-fps-4k" = 60
+"rear-max-video-zoom" = 3
+"rear-slowmo" = 1
+"rear-stage-light-portrait" = 1
+"rear-variable-frame-rate" = 1
+"spatial-over-capture" = 1
+"stage-light-portrait-preview" = 1
+
+[adt.product.camera.bytes]
+"front-stage-light-portrait" = ""
+"photos-live-video-rendering" = ""
+
+[adt.product.facetime.u32]
+"bitrate-2g" = 100
+"bitrate-3g" = 228
+"bitrate-lte" = 228
+"bitrate-wifi" = 2000
+"tnr-mode-back" = 10
+"tnr-mode-front" = 10
+
+[adt.product.facetime.bytes]
+"decoding" = "400100000f00f000400100001e00f000e00100000f007001e00100001e007001800200001e00e001000400001e000003"
+"encoding" = "400100000f00f000400100001e00f000e00100000f007001e00100001e007001800200001e00e001000400001e000003000500001e00d002"
+
+[adt.product.facetime.u64]
+"pref-decoding" = 216172910962803712
+
+[adt.product.iopm.u32]
+"aot-linger-time-ms" = 0
+"aot-mode" = 13
+
+[adt.product.maps.u32]
+"3d-imagery" = 0
+"3d-maps" = 0
+"navigation" = 0
+
+[adt.product.maps.bytes]
+"adaptive-ui" = ""
 
 [payload.adt]
 "chip_id" = "8150"
