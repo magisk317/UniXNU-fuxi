@@ -46,6 +46,22 @@ static uint32_t gLastSentLevel = 0xffffffffu;
 // [1] brightness requests, [2] last level written, [3] DSI hardware version, [4] DSI CTRL, [5] TRIG_CTRL, [6] DMA base left by the
 // boot loader, [7] commands sent, [8] command timeouts, [9] last error, [10] longest command (us), [11] command buffer physical address
 extern "C" {volatile int32_t native_backlight_stats[16];}
+// a63 wake-census observers (DEFINED in LegacyDisplayProbe.cpp / FuxiButtonProbe.cpp;
+// global-scope data there is the single definition. extern-keyword DECLARATIONS only -
+// the brace-block form would emit a definition here and duplicate-link (a63 attempt-1).)
+extern "C" volatile uint32_t native_legacy_swap_accepted_count;
+extern "C" volatile int32_t native_buttons_stats[10];
+extern "C" volatile uint32_t native_legacy_direct[14];  // a64: [0]=flips (LegacyDisplayProbe owns the definition)
+extern "C" bool fuxi_intf1_frame_count(uint32_t &fc);    // a64: INTF1 fc accessor (same file)
+// a67 KNIFE-A: ON-edge counter (DEFINED right here; the probe side declares it only -
+// a63 duplicate-link lesson) + submitter dict DECLARATIONS (definitions live in
+// LegacyDisplayProbe.cpp; identical struct layout, same token sequence).
+extern "C" volatile uint32_t fuxi_power_on_edges;
+struct FuxiSwapWho { int pid; char comm[20]; uint64_t n; };
+extern "C" FuxiSwapWho fuxi_swap_who[24];
+extern "C" uint32_t fuxi_swap_who_count;
+extern "C" uint64_t fuxi_swap_in_win, fuxi_swap_out_win;
+volatile uint32_t fuxi_power_on_edges = 0;
 
 namespace {
 constexpr uint64_t kDsi0 = 0xae94000;
@@ -95,7 +111,8 @@ void fail(int step, int error) {
 
 // One packet of 1 or 2 FIFO words (header word flags << 24 | type << 16 | word count, then the payload padded with 0xff) through
 // the TPG command-DMA FIFO; 0 when the link took it, else 1 not command mode, 2 DMA busy, 3 TPG in use, 4 DSI error before,
-// 5 error after, 6 timeout.
+// 5 error after, 6 timeout. dsiWaitIdle (a66) reports -1 = host never idled within its bound: the send was skipped,
+// which is NOT a wire rc -- it is the a65 permanent-wedge signature and must never be read as one.
 int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
     if ((rd(kCtrl) & 5u) != 5u) return 1;
     if (rd(kStatus) & 2u) return 2;
@@ -130,6 +147,20 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
     return rc;
 }
 
+// a66: bounded wait for the TPG command-DMA to go idle (kStatus bit1 clear AND kTpgCtrl
+// clear) before firing a ladder packet. a64 forensics showed the +300 ms slot lands inside
+// the wake burst; a65 then wedged the host on an illegal packet and every later send hit
+// rc=2. Poll with a hard bound; -1 = still busy at the bound (send skipped, permanent-wedge
+// evidence). Callers already sit on a timer thread and IODelay here is the same sleep class
+// the ladder itself performs.
+int dsiWaitIdle(int boundMs = 1500) {
+    for (int waited = 0; waited < boundMs; waited += 10) {
+        if (!(rd(kStatus) & 2u) && !rd(kTpgCtrl)) return waited;
+        IODelay(10000);
+    }
+    return -1;
+}
+
 // DCS long write 51 <hi> <lo>: last + long packet, type 0x39, 3 bytes.
 int sendLevel(uint32_t level) {
     if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
@@ -158,7 +189,12 @@ int sendLevel(uint32_t level) {
 class FuxiBacklight : public IOService {
     OSDeclareDefaultStructors(FuxiBacklight)
     IOWorkLoop *loop = nullptr;
-    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr;
+    IOTimerEventSource *fade = nullptr, *request = nullptr, *retry = nullptr, *sleepPower = nullptr, *wakeProbe = nullptr;
+    IOTimerEventSource *ladder = nullptr;   // a65: sleep-exit ladder after a power-key ON edge
+    uint32_t censusSwap = 0, censusRestore = 0;
+    int32_t censusButton = 0;
+    uint32_t censusFlips = 0, censusFc = 0;  // a64: wake-window baselines
+    int32_t censusButtonOff = 0;             // a64: count at the last OFF edge (pre-delta base)
     unsigned retries = 0;
     uint32_t level = 0, from = 0, to = 0;
     uint64_t start = 0, period = 0;
@@ -186,6 +222,30 @@ class FuxiBacklight : public IOService {
     }
     static void retryFired(OSObject *owner, IOTimerEventSource *) {
         if (FuxiBacklight *self = static_cast<FuxiBacklight *>(owner)) self->setLevel(self->level);
+    }
+    // a66 WAKE-LADDER v2 (a65 verdict, continuation 71): the round-1 bet header 0x80050001
+    // (type 0x05 = short write claiming 2 params) is wire-ILLEGAL for the no-param commands
+    // 0x42/0x11 -- the host ACCEPTED the malformed packet (rc=0 means DMA done, not panel
+    // accept) and the TPG never freed again: dcs frozen at 125, every later send rc=2, INTF1
+    // scan engine dead while swaps/flips kept drawing to a dead scanout. NEVER bet on the
+    // wire. v2 fires only the boot-proven long family (type 0x39, 1 byte) for both power-up
+    // commands (Sleep Out 0x42, wait >=120 ms, Display On 0x11 per spec -- still unread on
+    // wire: a65's long forms were all refused rc=2 behind the wedge), each behind a bounded
+    // idle wait so a busy wake-burst host defers rather than poisons or collides; wait=-1
+    // means the host was permanently busy and the send was skipped. No-op-safe: both
+    // commands are documented no-ops on a panel that is not sleeping / already on.
+    static void ladderFired(OSObject *owner, IOTimerEventSource *) {
+        if (FuxiBacklight *self = static_cast<FuxiBacklight *>(owner)) {
+            int wso = dsiWaitIdle();
+            int so = wso < 0 ? -1 : dsiSend(0xc0390001u, 0xffffff42u, 2);
+            IODelay(130000);
+            int wdn = dsiWaitIdle();
+            int dn = wdn < 0 ? -1 : dsiSend(0xc0390001u, 0xffffff11u, 2);
+            IODelay(20000);
+            __atomic_store_n(&gForceSend, true, __ATOMIC_RELEASE);
+            self->setLevel(self->level);
+            printf("[fuxi-backlight] wake-ladder: so=%d don=%d wait=%d/%d level=0x%x\n", so, dn, wso, wdn, self->level);
+        }
     }
     static void fadeStep(OSObject *owner, IOTimerEventSource *sender) {
         FuxiBacklight *self = static_cast<FuxiBacklight *>(owner);   // see impersonate()
@@ -215,6 +275,41 @@ class FuxiBacklight : public IOService {
             fuxi_cpufreq_display_power(false);
             fuxi_gpu_display_power(false);
             fuxi_wifi_display_power(false);
+        }
+    }
+    static void wakeProbeFired(OSObject *owner, IOTimerEventSource *) {
+        FuxiBacklight *self = static_cast<FuxiBacklight *>(owner);   // see impersonate()
+        if (!self) return;
+        // a64 (a63 rode SWAP-DRAWN: frames were accepted, panel stayed dark):
+        // fc = INTF1 frame counter = panel-side scanout liveness; flips = our commit
+        // accounting. Pre-registered fork on a DARK power-key wake:
+        //   FC-LIVE  fc >= ~100 in the 2 s probe => panel scanning => convict band is
+        //            downstream (DCS/backlight -> panel electrical).
+        //   FC-FLAT  fc ~0 => scanout/pipe never resumed => convict native_legacy_pm /
+        //            sleepPowerFired OFF-path.
+        // fc_ok=0 => register read failed, ignore fc. swaps/buttons semantics a63.
+        // Design-blind fix (a63): the causing press lands between OFF and ON, so the
+        // a63 ON-edge baseline never saw it (all rows buttons=+0). buttons_pre spans
+        // OFF->ON (the causing press), buttons_post spans ON->probe (extra presses).
+        uint32_t fcNow = 0;
+        const bool fcOk = fuxi_intf1_frame_count(fcNow);
+        printf("[fuxi-backlight] wake-census: swaps=+%u flips=+%u fc=+%u fc_ok=%d buttons_pre=%+d buttons_post=%+d restore=0x%x dcs=%d\n",
+               (unsigned)(native_legacy_swap_accepted_count - self->censusSwap),
+               (unsigned)(native_legacy_direct[0] - self->censusFlips),
+               fcOk ? (unsigned)(fcNow - self->censusFc) : 0u, fcOk ? 1 : 0,
+               (int)(self->censusButton - self->censusButtonOff),
+               (int)(native_buttons_stats[2] - self->censusButton),
+               self->censusRestore, (int)native_backlight_stats[7]);
+        // a67 KNIFE-A: the presenter NAMES behind the wake-window counts above.
+        printf("[fuxi-backlight] swap-who: in=%llu out=%llu n=%u\n",
+               (unsigned long long)fuxi_swap_in_win, (unsigned long long)fuxi_swap_out_win,
+               (unsigned)fuxi_swap_who_count);
+        {
+            uint32_t nsw = fuxi_swap_who_count;
+            for (uint32_t wi = 0; wi < nsw; wi++) {
+                printf("[fuxi-swapwho] %s[%d]=%llu\n", fuxi_swap_who[wi].comm, fuxi_swap_who[wi].pid,
+                       (unsigned long long)fuxi_swap_who[wi].n);
+            }
         }
     }
     void publish(uint32_t value) {
@@ -268,8 +363,11 @@ public:
         request = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::requestFired);
         retry = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::retryFired);
         sleepPower = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::sleepPowerFired);
-        if (!loop || !fade || !request || !retry || !sleepPower || loop->addEventSource(fade) ||
-            loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(sleepPower)) return false;
+        wakeProbe = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::wakeProbeFired);
+        ladder = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::ladderFired);
+        if (!loop || !fade || !request || !retry || !sleepPower || !wakeProbe || !ladder || loop->addEventSource(fade) ||
+            loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(sleepPower) ||
+            loop->addEventSource(wakeProbe) || loop->addEventSource(ladder)) return false;
         // The panel's level cannot be read back here: start from the middle of the normal range (the first request moves it).
         level = to = kMaxLevel / 2;
         uint32_t control = 1;
@@ -303,6 +401,7 @@ public:
             fuxi_sensors_display_power(1);
             if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
             fuxi_cpufreq_display_power(true);
+            fuxi_power_on_edges = fuxi_power_on_edges + 1;  // a67: open a swap wake-window
             fuxi_gpu_display_power(true);
             // Wake the DVFS governors immediately (same trio as tap-to-wake):
             // the *_display_power legs only manage power domains; without the
@@ -327,7 +426,18 @@ public:
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
             if (!wasOn) printf("[fuxi-backlight] display power ON: restoring level 0x%x +governors-woken\n", restore);
+            if (!wasOn && ladder) ladder->setTimeoutMS(300);   // a65: sleep-exit ladder after the DBV restore
+            if (!wasOn && wakeProbe) {
+                censusSwap = native_legacy_swap_accepted_count;
+                censusButton = native_buttons_stats[2];
+                censusFlips = native_legacy_direct[0];
+                uint32_t fc0 = 0;
+                censusFc = fuxi_intf1_frame_count(fc0) ? fc0 : 0u;
+                censusRestore = restore;
+                wakeProbe->setTimeoutMS(2000);
+            }
         } else {
+            censusButtonOff = native_buttons_stats[2];  // a64: baseline for the next wake census's pre-delta
             fuxi_touch_display_power(false);
             fuxi_sensors_display_power(0);
             if (&fuxi_gnss_display_power) fuxi_gnss_display_power(false);
@@ -423,6 +533,7 @@ public:
                 fuxi_sensors_display_power(1);
                 if (&fuxi_gnss_display_power) fuxi_gnss_display_power(true);
                 fuxi_cpufreq_display_power(true);
+                fuxi_power_on_edges = fuxi_power_on_edges + 1;  // a67: open a swap wake-window
                 fuxi_gpu_display_power(true);
                 // Wake the DVFS governors immediately (same trio as tap-to-wake):
                 // the *_display_power legs only manage power domains; without the

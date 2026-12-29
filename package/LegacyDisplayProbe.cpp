@@ -66,6 +66,8 @@ extern "C" volatile int native_keyevents_status;
 extern "C" volatile int sheng_watchdog_policy_status;
 extern "C" boolean_t disableConsoleOutput;
 extern "C" void proc_name(int pid, char *buf, int size);
+extern "C" int proc_selfpid(void);                  // a67: kernel symbol, declared locally
+extern "C" volatile uint32_t fuxi_power_on_edges;   // a67: DEFINED in FuxiBacklight.cpp
 extern "C" void qcom_usb_debug_set_screenshot_buffer(uint8_t *buffer, size_t bytes);
 extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
@@ -80,6 +82,14 @@ extern "C" volatile uint32_t native_legacy_direct[14];
 // every shot self-reports "taken under flips=N, ack=A".
 extern "C" volatile uint32_t fuxi_display_ack_seen = 0;
 extern "C" volatile uint32_t native_legacy_formats[10];
+// fuxi(a68): validate provenance written by the GopFramebuffer driver.
+extern "C" volatile uint32_t gFuxiValSite[2];
+extern "C" volatile uint32_t gFuxiValDpy[4];
+extern "C" volatile uint32_t gFuxiValSrf[2];
+extern "C" volatile uint32_t gFuxiValLeg;
+extern "C" volatile uint32_t gFuxiValSub;
+extern "C" volatile uint32_t gFuxiValSubRaw[4];
+extern "C" volatile uint32_t gFuxiValEdrSeen;
 extern "C" volatile uint32_t native_dpu_direct_info[24]; // fuxi(171): slots 16..20 = glue flush-witness
 extern "C" volatile uint64_t native_legacy_e1_stats[16];
 extern "C" volatile uint32_t native_gpu_dcvs[15];
@@ -316,6 +326,21 @@ __attribute__((noinline)) void native_legacy_swap_validation_checkpoint(bool, un
     __asm__ volatile("" ::: "memory");
 }
 
+// a67 KNIFE-A: accepted-swap submitter identity census. native_legacy_swap_validation_observed
+// runs on the SUBMITTING thread (the GFB validateSwap override calls this hook synchronously),
+// so proc_selfpid/proc_name here names exactly who drew each frame. A capped dict keyed by
+// pid+comm accumulates per-process totals; the in/out split against the latest display ON edge
+// (fuxi_power_on_edges, 200-swap window) answers the a66 headline question: WHO presents on a
+// power-key wake. Printing rides the FB wake-probe beat, never this hot path.
+struct FuxiSwapWho { int pid; char comm[20]; uint64_t n; };
+extern "C" {
+FuxiSwapWho fuxi_swap_who[24];
+uint32_t fuxi_swap_who_count;
+uint64_t fuxi_swap_in_win, fuxi_swap_out_win;
+}
+static uint32_t gSwapWinSeen;
+static uint64_t gSwapWinMark;
+
 volatile uint32_t native_legacy_swap_accepted_count, native_legacy_swap_rejected_count, native_legacy_rej_reason;
 volatile uint64_t native_legacy_rej_surfaces[4];
 volatile uint32_t native_legacy_rej_state[3], native_legacy_rej_options[3], native_legacy_rej_size[2], native_legacy_rej_rects[2][4];
@@ -378,7 +403,7 @@ static void recordRejectedSwap(unsigned reason, const void *request, const void 
     const uint32_t swrejN = gSwrejPrinted;
     if (swrejN < 12u) {
         gSwrejPrinted = swrejN + 1u;
-        printf("[fuxi-swrej %u t=%us] reason=%u r0=(%d,%d,%d,%d) r1=(%d,%d,%d,%d) masks=%u,%u,%u opts=%u,%u,%u dims=%ux%u cls=%s\n",
+        printf("[fuxi-swrej %u t=%us] reason=%u r0=(%d,%d,%d,%d) r1=(%d,%d,%d,%d) masks=%u,%u,%u opts=%u,%u,%u dims=%ux%u cls=%s site=%u dpy=%ux%u srf=%ux%u legs=0x%x sdp=%ux%u sub=0x%x raw=%x,%x,%x,%x\n",
                swrejN, (unsigned)(probeNowUs() / 1000000ull), reason,
                (int)native_legacy_rej_rects[0][0], (int)native_legacy_rej_rects[0][1],
                (int)native_legacy_rej_rects[0][2], (int)native_legacy_rej_rects[0][3],
@@ -389,7 +414,13 @@ static void recordRejectedSwap(unsigned reason, const void *request, const void 
                (unsigned)native_legacy_rej_options[0], (unsigned)native_legacy_rej_options[1],
                (unsigned)native_legacy_rej_options[2],
                (unsigned)native_legacy_rej_size[0], (unsigned)native_legacy_rej_size[1],
-               (const char *)native_legacy_rej_class);
+               (const char *)native_legacy_rej_class,
+               (unsigned)gFuxiValSite[0], (unsigned)gFuxiValDpy[0], (unsigned)gFuxiValDpy[1],
+               (unsigned)gFuxiValSrf[0], (unsigned)gFuxiValSrf[1],
+               (unsigned)gFuxiValLeg, (unsigned)gFuxiValDpy[2], (unsigned)gFuxiValDpy[3],
+               (unsigned)gFuxiValSub,
+               (unsigned)gFuxiValSubRaw[0], (unsigned)gFuxiValSubRaw[1],
+               (unsigned)gFuxiValSubRaw[2], (unsigned)gFuxiValSubRaw[3]);
     }
 }
 
@@ -420,11 +451,12 @@ static void recordAcceptedSwap(const void *request, const void *surface) {
         const char *cls = meta ? meta->getClassName() : nullptr;
         if (cls) strlcpy(name, cls, sizeof(name));
     }
-    printf("[fuxi-swacc %u t=%us] dims=%ux%u r0=(%d,%d,%d,%d) r1=(%d,%d,%d,%d) opts=%u,%u cls=%s\n",
+    printf("[fuxi-swacc %u t=%us] dims=%ux%u r0=(%d,%d,%d,%d) r1=(%d,%d,%d,%d) opts=%u,%u cls=%s site=%u dpy=%ux%u\n",
            n, (unsigned)(probeNowUs() / 1000000ull), (unsigned)dims[0], (unsigned)dims[1],
            (int)rect0[0], (int)rect0[1], (int)rect0[2], (int)rect0[3],
            (int)rect1[0], (int)rect1[1], (int)rect1[2], (int)rect1[3],
-           (unsigned)opts[0], (unsigned)opts[1], name);
+           (unsigned)opts[0], (unsigned)opts[1], name,
+           (unsigned)gFuxiValSite[1], (unsigned)gFuxiValDpy[2], (unsigned)gFuxiValDpy[3]);
 }
 
 #define NATIVE_LEGACY_FRAMES 32
@@ -581,21 +613,24 @@ static void fuxiSwapStormBreakerFire(uint64_t now) {
     snprintf(pbuf, sizeof pbuf, "[fuxi-swapstorm] ids acc-before-run=%u reject-number-range=%u..%u\n",
              (unsigned)gSwapRunAccBefore, (unsigned)gSwapRunRejFirst, (unsigned)gSwapRunRejLast);
     printf("%s", pbuf);
-    snprintf(pbuf, sizeof pbuf, "[fuxi-swapstorm] dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | gate177 th=%u thu=%ums gap=%uus | prepare=%u last-rej reason=%u\n",
+    snprintf(pbuf, sizeof pbuf, "[fuxi-swapstorm] dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | gate177 th=%u thu=%ums gap=%uus | prepare=%u last-rej reason=%u site=%u dpy=%ux%u srf=%ux%u\n",
              (unsigned)d[0], (unsigned)d[9], (unsigned)d[11], (unsigned)d[12], (unsigned)d[13],
              (unsigned)native_legacy_prepare_gate_sleeps, (unsigned)native_legacy_prepare_gate_ms,
              (unsigned)native_legacy_prepare_gate_gap_us, (unsigned)native_legacy_prepare_calls,
-             (unsigned)native_legacy_swap_validation_reason);
+             (unsigned)native_legacy_swap_validation_reason,
+             (unsigned)gFuxiValSite[0], (unsigned)gFuxiValDpy[0], (unsigned)gFuxiValDpy[1],
+             (unsigned)gFuxiValSrf[0], (unsigned)gFuxiValSrf[1]);
     printf("%s", pbuf);
     snprintf(pbuf, sizeof pbuf,
-             "SWAP-STORM-BREAKER t=%us run=%u/%us rej=%u acc=%u hist=%x/%x/%x/%x/%x/%x flips=%u fence to=%u max=%uus gate th=%u thu=%u lit=%u off=%us",
+             "SWAP-STORM-BREAKER t=%us run=%u/%us rej=%u acc=%u hist=%x/%x/%x/%x/%x/%x flips=%u fence to=%u max=%uus gate th=%u thu=%u lit=%u off=%us site=%u dpy=%ux%u",
              bootSec, (unsigned)gSwapRejRun, runSec, (unsigned)native_legacy_swap_rejected_count,
              (unsigned)native_legacy_swap_accepted_count,
              (unsigned)gSwapReasonTotal[0], (unsigned)gSwapReasonTotal[1], (unsigned)gSwapReasonTotal[2],
              (unsigned)gSwapReasonTotal[3], (unsigned)gSwapReasonTotal[4], (unsigned)gSwapReasonTotal[5],
              (unsigned)d[0], (unsigned)d[12], (unsigned)d[11],
              (unsigned)native_legacy_prepare_gate_sleeps, (unsigned)native_legacy_prepare_gate_ms,
-             (unsigned)(native_legacy_pm_ordinal != 0), offSec);
+             (unsigned)(native_legacy_pm_ordinal != 0), offSec,
+             (unsigned)gFuxiValSite[0], (unsigned)gFuxiValDpy[0], (unsigned)gFuxiValDpy[1]);
     // Let the console ring drain into the QUD collector before detonating. IOSleep is only
     // lawful off interrupt context; the verdict path is a synchronous caller (the fuxi(177)
     // gate parks in the same family), so this normally sleeps. panic() itself is lawful in
@@ -609,6 +644,35 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
     if (accepted) {
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
         recordAcceptedSwap(request, surface);
+        // a67 KNIFE-A: name the submitter + wake-window classification.
+        {
+            int pid = proc_selfpid();
+            char nm[20];
+            nm[0] = '\0';
+            proc_name(pid, nm, sizeof(nm));
+            uint32_t si = 0, sn = fuxi_swap_who_count;
+            for (; si < sn; si++) {
+                if (fuxi_swap_who[si].pid == pid && strncmp(fuxi_swap_who[si].comm, nm, 20) == 0) {
+                    fuxi_swap_who[si].n = fuxi_swap_who[si].n + 1;
+                    break;
+                }
+            }
+            if (si == sn && sn < 24) {
+                fuxi_swap_who[sn].pid = pid;
+                strncpy(fuxi_swap_who[sn].comm, nm, 20);
+                fuxi_swap_who[sn].n = 1;
+                fuxi_swap_who_count = sn + 1;
+            }
+            if (fuxi_power_on_edges != gSwapWinSeen) {
+                gSwapWinSeen = fuxi_power_on_edges;
+                gSwapWinMark = native_legacy_swap_accepted_count;
+            }
+            if (native_legacy_swap_accepted_count - gSwapWinMark <= 200) {
+                fuxi_swap_in_win = fuxi_swap_in_win + 1;
+            } else {
+                fuxi_swap_out_win = fuxi_swap_out_win + 1;
+            }
+        }
     }
     else { native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1; recordRejectedSwap(reason, request, surface); }
     native_legacy_swap_validation_calls = native_legacy_swap_validation_calls + 1;
@@ -934,6 +998,17 @@ static uint32_t fuxiMdpVal(unsigned off) {
     uint32_t v = 0;
     return fuxiMdpRd(off, v) ? v : 0xdeadbeefu;
 }
+
+// fuxi(a64): INTF1 frame-counter accessor exported to the backlight wake census.
+// fc (INTF1 +0x350AC) free-ran at 60.5 Hz through the logo freeze (t154 V1 verdict)
+// = panel-side scanout liveness, independent of our own flip accounting
+// (native_legacy_direct[0]). The 0x35 page is the SAME page the [fuxi-dputop] beats
+// read per cycle since knife-171c (t150/t152/t153+ page-proven alive), so this adds
+// no new first-shot page map; fuxiMdpRd's lazy per-page map + failure latch is the
+// whole guard.
+extern "C" bool fuxi_intf1_frame_count(uint32_t &fc) {
+    return fuxiMdpRd(0x350acu, fc);
+}
 static void fuxiDpuTopLog(unsigned sec) {
     // fuxi(168) sanity gate: run the census only after MDP version (glue mdp[0], value echoed in the
     // [fuxi-dpu] snapshot line as mdp=0x90000000) proves we are pointed at the real register file. Any
@@ -1152,10 +1227,10 @@ static void fuxiStallDiagThread(void *, wait_result_t) {
         // of <=18 specs. Verdict tokens kept verbatim; the [fuxi-snap-io]
         // tag stays on the flips/fence line so the classification tuple
         // (flips= fence= max= to= slow=) still greps as one line.
-        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u)\n",
+        printf("[fuxi-snap-io t=%us] touch n=%u raw=(%d,%d) hid=%u irq=%u/%u | dpu flips=%u fence=%u(max=%uus to=%u slow=%u) | edr=%u\n",
                sec, native_touch_contacts, native_touch_last_x, native_touch_last_y,
                native_touch_hid_reports, native_touch_irq_stats[1], native_touch_irq_stats[2],
-               d[0], d[9], d[11], d[12], d[13]);
+               d[0], d[9], d[11], d[12], d[13], (unsigned)gFuxiValEdrSeen);
         printf("[fuxi-snap-pc t=%us] pc=%u pr=%u att=%u pf=%u pu=%uus | hap=%d(%d/%d) | fw=%x fwc=%u fbr=%x ftar=%x fpar=%x tick=%llu th=%u thu=%u gap=%u\n",
                sec,
                native_legacy_prepare_calls, native_legacy_prepare_reason,

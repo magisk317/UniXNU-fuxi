@@ -283,7 +283,7 @@ static void fuxi_crash_peek(const char *needle, size_t maxBytes, char *lastSig)
     static const char *const toks[] = {
         "\"termination\"", "failed to find service", "sbdisplay", "BSService",
         "\"exception\"", "\"signal\"", "EXC_BREAKPOINT", "\"faultingThread\"",
-        "\"triggered\"", "display.services",
+        "\"triggered\"", "\"frames\":[", "display.services",
         // fuxi(a47): the both-defined fatal message head gets its OWN token with
         // a forward-biased wide window so env=%@ (our JSON) and the head of the
         // runtime info=%@ dictionary both fit in one printed row.
@@ -297,9 +297,15 @@ static void fuxi_crash_peek(const char *needle, size_t maxBytes, char *lastSig)
         while (p && hits < 4 && budget >= 400) {
             const long off = (long)(p - txt);
             const int wide = strcmp(toks[t], "cannot be defined in both") == 0;
-            long start = off - (wide ? 40 : 160);
+            // a64 (a63 ride): the dasd cr| line died right at "id":927 - the faulting
+            // thread's frames array lives PAST the 340 B window. Forward-biased wide
+            // window on "frames":[ so threads[0] (faultingThread:0 in every .ips seen)
+            // rides the log line; capped at two windows so the 6400 B budget survives.
+            const int framesTok = strcmp(toks[t], "\"frames\":[") == 0;
+            if (framesTok && hits >= 2) break;
+            long start = off - (wide ? 40 : framesTok ? 12 : 160);
             if (start < 0) start = 0;
-            int len = wide ? 1500 : 340;
+            int len = wide ? 1500 : framesTok ? 2400 : 340;
             if ((size_t)start + (size_t)len > got) len = (int)(got - (size_t)start);
             printf("[fuxi-jobs] cr| %s#%d@%ld %.*s\n", needle, hits, off, len, txt + start);
             budget -= (size_t)len;
