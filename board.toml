@@ -540,7 +540,6 @@ model = "V57AP"
 "hme-in-arkit" = 1
 "hme-refresh-rate" = 85
 "iap2-protocol-supported" = 1
-"island-notch-location" = 144
 "itunes-min-ver" = 721408
 "large-format-phone" = 0
 "location-reminders" = 1

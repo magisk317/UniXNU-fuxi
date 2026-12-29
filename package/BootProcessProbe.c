@@ -960,7 +960,12 @@ static void
 fuxi_thr_table(struct fuxi_watch_row *wr, unsigned wslot)
 {
 	const char *pn = kWatchedProcs[wslot];
-	if (strcmp(pn, "launchd") != 0 && strcmp(pn, "backboardd") != 0) {
+	/* fuxi(a77): sharingd joins the thread-table print. Its threads were always
+	 * captured (watched since a73) but never shown; the SharingServices endpoint
+	 * is served by a NON-main thread and main sits trap=515 at cpu=0 forever,
+	 * so [fuxi-top] (CPU-active samples) structurally cannot see the stall. */
+	if (strcmp(pn, "launchd") != 0 && strcmp(pn, "backboardd") != 0 &&
+	    strcmp(pn, "sharingd") != 0) {
 		return;
 	}
 	gThrSeen[wslot]++;

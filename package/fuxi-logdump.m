@@ -60,6 +60,11 @@ static const char *const kDefaultProcesses[] = {
     // boot; MobileGestaltHelper (pid sighted as p=123) prints ZERO MGCache lines - the
     // roster is the only way to see whether it refuses, fails, or never wakes.
     "MobileGestaltHelper",
+    // fuxi(a77): torch/capture upstream watch (a76 verdicts: torch icon present
+    // but dead on press with ZERO cameracaptured rows; camera opens yet never
+    // captures - the request dies upstream of the capture agent, so watch the
+    // ControlCenter toggle and the Fig/media layer that owns it).
+    "Camera", "mediaserverd", "mediaremoted", "ControlCenter",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];
