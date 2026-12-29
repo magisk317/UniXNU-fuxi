@@ -983,6 +983,7 @@ fuxi_fp_walk_bbd(struct fuxi_watch_row *wr, unsigned wslot, task_t t)
 #define FUXI_TASKLIST_MAX 640
 struct fuxi_task_slot {
 	uint64_t task;
+	uint64_t proc;
 	int pid;
 	char name[20];
 };
@@ -1299,7 +1300,7 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 		return;
 	}
 	gPeerBudget--;
-	char db[320];
+	char db[1024];
 	const uint64_t otask = (uint64_t)(uintptr_t)ot->t_tro->tro_task;
 	if (otask == 0 || !fuxi_kptr_ok((const void *)(uintptr_t)otask)) {
 		snprintf(db, sizeof(db), "[fuxi-ulink] U-PEER %s[%d] "
@@ -1519,6 +1520,168 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 					db[n2++] = '\n';
 					db[n2] = '\0';
 					fuxi_emit(db);
+				}
+				/* fuxi(a86) K-KQDUMP: a85 decoded the sole
+				 * armed-klist backlog port's knote as an
+				 * EVFILT_MACHPORT kevent whose kn_kq_packed
+				 * (bits[22..63] of the +32 word, 42-bit
+				 * sign-extended) names a kqueue. C101
+				 * eventvar.h puts struct proc *kq_p at
+				 * +0xb8 of the common kqueue core (observed
+				 * core size 0xc8), shared by all kqueue
+				 * flavours, so the owner process is one
+				 * plain word away - named ONLY by pointer-
+				 * matching the snapshot side table (zero
+				 * proc derefs, zero proc_pid() on the
+				 * candidate: a20/a21 instrument-suicide
+				 * doctrine). Double signature - this
+				 * knote's tqe_prev == kq+0xc8 (queue or
+				 * bucket-0 head slot) AND that slot holds
+				 * this very knote - gates the owner match;
+				 * a bogus decode can never pass both. The
+				 * packed core word (+0xb0: kq_state|
+				 * kq_level|kq_count) and words 23..28 ride
+				 * along for offline decode (KQ_SLEEP 0x2 =
+				 * owner parked in kevent RIGHT NOW). a87:
+				 * the slot signature is proven on the window
+				 * words ALREADY IN HAND BEFORE the first kq
+				 * deref - a86's bad shift decoded into the
+				 * unmapped top hole, the top-byte kptr guard
+				 * waved it through and the scan thread died
+				 * silently on the probe read. */
+				if (ki == 0u) {
+					uint64_t kqv = (uint64_t)(((int64_t)
+					    kwv[4]) >> 22);
+					uint64_t slot = (uint64_t)kwv[1];
+					if (kqv != 0u && ((kqv & 7u) == 0u) &&
+					    slot == kqv + 0xc8u &&
+					    fuxi_kptr_ok(
+					    (const void *)(uintptr_t)kqv)) {
+						const volatile uint64_t *kv;
+						int n3, w3, opid, sigok, sigok2, hits;
+						const char *onm;
+						uint64_t cand, pcv;
+						kv = (const volatile uint64_t *)
+						    (uintptr_t)kqv;
+						sigok = (slot == kqv + 0xc8u &&
+						    (uint64_t)kv[25] == kn) ?
+						    1 : 0;
+						/* a88: a87's +0xb8 kq_p read landed
+						 * one word RIGHT of this tree's core
+						 * (16B lck_spin_t head puts kq_p at
+						 * +0xa0, kq_knopes head at +0xa8);
+						 * dump the full core window and match
+						 * EVERY word against the side table -
+						 * offline anchor picks the layout,
+						 * inline MATCHes name the keeper. */
+						/* fuxi(a89): tree source is ground truth - 16B lck_spin_t
+						 * head puts kq_state/level/count at +0x10, kq_p at
+						 * +0x18, kq_knlocks at +0x20; a88's eight empty
+						 * heads were kqworkq buckets 5..12 with the
+						 * suppressed head at +0xf8, so the base is a
+						 * genuine kqworkq and a87/a88 read kq_p and the
+						 * state word from bucket slots. Read the true
+						 * core words (kv[2..8]), name kq_p=kv[3] by
+						 * side-table pointer match, and cross-check the
+						 * knote's own QoS-bucket head word 5+2*qidx
+						 * (inside the range a88 already read: qidx<13
+						 * caps it at word 29). knote word4 unpacks
+						 * kn_status:12|qos:10|kq:42 - dump status and
+						 * the qos bits for the KN_DROPPING lead. */
+						unsigned qidx = (unsigned)((kwv[4]
+						    >> 12) & 0xfu);
+						uint64_t bq = 0;
+						if (qidx < 13u) {
+							bq = (uint64_t)kv[5 + 2 * qidx];
+						}
+						sigok2 = (bq == kn) ? 1 : 0;
+						hits = 0;
+						for (w3 = 2; w3 < 9; w3++) {
+							pcv = (uint64_t)kv[w3];
+							if (pcv == 0u) {
+								continue;
+							}
+							for (opid = 0; opid < (int)
+							    gFuxiTaskListCount; opid++) {
+								if (gFuxiTaskList[opid].proc
+								    == pcv) {
+									hits++;
+									break;
+								}
+							}
+						}
+						cand = (uint64_t)kv[3];
+						opid = -1;
+						onm = "?";
+						if (cand != 0u) {
+							for (opid = 0; opid < (int)
+							    gFuxiTaskListCount; opid++) {
+								if (gFuxiTaskList[opid].proc
+								    == cand) {
+									onm = gFuxiTaskList[
+									    opid].name;
+									break;
+								}
+							}
+							if (onm[0] == '?') {
+								opid = -1;
+							}
+						}
+						n3 = snprintf(db, sizeof(db),
+						    "[fuxi-ulink] U-KQ %s[%d] "
+						    "idx=%u kq=0x%llx sig=%d "
+						    "kkn=0x%llx qidx=%u bq=0x%llx "
+						    "sig2=%d hits=%d kqp=0x%llx "
+						    "owner=%s[%d] st=0x%x lvl=%u "
+						    "cnt=%u knl=0x%llx knst=0x%x "
+						    "qovr=%u fd=%u",
+						    pn, pid, (unsigned)idx,
+						    (unsigned long long)kqv, sigok,
+						    (unsigned long long)kn, qidx,
+						    (unsigned long long)bq, sigok2,
+						    hits,
+						    (unsigned long long)cand,
+						    onm, opid,
+						    (unsigned)(kv[2] & 0xffffu),
+						    (unsigned)((kv[2] >> 16) &
+						    0xffffu),
+						    (unsigned)(kv[2] >> 32),
+						    (unsigned long long)kv[4],
+						    (unsigned)(kwv[4] & 0xfffu),
+						    (unsigned)((kwv[4] >> 16) & 7u),
+						    (unsigned)((kwv[4] >> 19) & 1u));
+						for (w3 = 2; w3 < 9 && n3 > 0 &&
+						    n3 < (int)sizeof(db) - 80; w3++) {
+							pcv = (uint64_t)kv[w3];
+							n3 += snprintf(db + (size_t)n3,
+							    sizeof(db) - (size_t)n3,
+							    " c%d=0x%llx", w3,
+							    (unsigned long long)pcv);
+							if (pcv != 0u) {
+								for (opid = 0; opid < (int)
+								    gFuxiTaskListCount;
+								    opid++) {
+									if (gFuxiTaskList[opid].proc
+									    == pcv) {
+										n3 += snprintf(
+										    db + (size_t)n3,
+										    sizeof(db) -
+										    (size_t)n3,
+										    "M(%s)",
+										    gFuxiTaskList[
+										    opid].name);
+										break;
+									}
+								}
+							}
+						}
+						if (n3 > 0 &&
+						    n3 < (int)sizeof(db) - 2) {
+							db[n3++] = '\n';
+							db[n3] = '\0';
+							fuxi_emit(db);
+						}
+					}
 				}
 				kn = (uint64_t)kwv[3];
 			}
@@ -1827,6 +1990,7 @@ scan_proc(proc_t p, void *arg)
 	if (gFuxiTaskListCount < FUXI_TASKLIST_MAX) {
 		struct fuxi_task_slot *ts = &gFuxiTaskList[gFuxiTaskListCount++];
 		ts->task = (uint64_t)(uintptr_t)task;
+		ts->proc = (uint64_t)(uintptr_t)p;
 		ts->pid = pid;
 		snprintf(ts->name, sizeof(ts->name), "%s", name != NULL ? name : "?");
 	}
