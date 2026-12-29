@@ -79,6 +79,39 @@ void chargeHmac(const uint8_t *key, uint32_t keyBytes, const uint8_t *message, u
 const ShengChargeCrypto kChargeCrypto = {chargeRandom, chargeHmac};
 }
 
+// a69 (R242#2): dasd and powerd hunt a named battery-pack service ('No match for
+// AppleSmartBatteryPack IOService' every ride + powerd 'packId=0 status=0xe00002d8' x11). Real
+// multi-cell phones publish it; this face mirrors the gauge below on every refresh and carries no
+// source of its own.
+class AppleSmartBatteryPack : public IOPMPowerSource {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+
+public:
+    // fuxi(a69): the IOPMPowerSource setters are protected; mirror the gauge through
+    // this member function where touching our own inherited protected face is legal.
+    void mirror(bool installed, bool external, bool charging, unsigned percent,
+                unsigned millivolts, int milliamps, int temperature, bool temperature_valid) {
+        setBatteryInstalled(installed);
+        setExternalConnected(external);
+        setExternalChargeCapable(external);
+        setIsCharging(charging);
+        setCurrentCapacity(percent);
+        setMaxCapacity(100);
+        setVoltage(millivolts);
+        setAmperage(milliamps);
+        // a71 (R244): dasd hunts "VirtualTemperature across all AppleSmartBatteryPack nodes";
+        // mirror the gauge temperature onto the pack registry face next to the standard keys.
+        if (temperature_valid) {
+            OSNumber *vt = OSNumber::withNumber((long long)temperature, 32);
+            if (vt) { setProperty("VirtualTemperature", vt); vt->release(); }
+            OSNumber *tp = OSNumber::withNumber((long long)temperature, 32);
+            if (tp) { setProperty("Temperature", tp); tp->release(); }
+        }
+        updateStatus();
+    }
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOPMPowerSource)
+
 class AppleSmartBattery : public IOPMPowerSource {
     OSDeclareDefaultStructors(AppleSmartBattery)
     IOWorkLoop *loop = nullptr;
@@ -89,6 +122,9 @@ class AppleSmartBattery : public IOPMPowerSource {
     uint32_t ringHead = 0, ringCount = 0;
     volatile uint32_t channelUp = 0, channelChanged = 0, channelLost = 0;
     bool wasUp = false, published = false;
+    bool packTried = false;
+    AppleSmartBatteryPack *pack = nullptr;
+
     uint32_t refreshes = 0;
     ShengBattmgr bm;
     ShengChargeAuth auth;
@@ -365,6 +401,28 @@ class AppleSmartBattery : public IOPMPowerSource {
                    s.full_mah, s.design_mah, maxCapPct, s.cycles, s.temperature, s.temperature_valid);
         }
         updateStatus();
+        // a69 (R242#2): publish the named pack face once and mirror the gauge per refresh.
+        if (published) {
+            if (!pack && !packTried) {
+                packTried = true;
+                AppleSmartBatteryPack *cand = OSTypeAlloc(AppleSmartBatteryPack);
+                if (cand && cand->init() && cand->attach(this)) {
+                    pack = cand;
+                    pack->registerService();
+                    printf("[fuxi-battery] published AppleSmartBatteryPack\n");
+                } else {
+                    if (cand) { cand->detach(this); cand->release(); }
+                    printf("[fuxi-battery] AppleSmartBatteryPack alloc failed\n");
+                }
+            }
+            if (pack) {
+                pack->mirror(s.present != 0, s.external != 0, s.charging != 0,
+                             (unsigned)s.percent,
+                             (unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0),
+                             s.current_ma, s.temperature, s.temperature_valid != 0);
+            }
+        }
+
     }
     void counters() {
         native_battery_stats[6] = (int32_t)bm.cycles_done;
