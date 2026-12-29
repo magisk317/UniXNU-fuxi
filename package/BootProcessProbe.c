@@ -953,6 +953,112 @@ fuxi_fp_walk_bbd(struct fuxi_watch_row *wr, unsigned wslot, task_t t)
 	fuxi_emit(db);
 }
 
+/* fuxi(a78): [fuxi-ulink] names the kernel ulock mirror behind a main-thread
+ * trap=515 park. sys_ulock.c parks on the thread's ts_waitq with event
+ * ULOCK_TO_EVENT(ull) = the ull_t pointer itself, so wait_event decodes
+ * directly: ull_owner@0 is the holder thread resolved from the lock word at
+ * wait time - authoritative even where the a35 live-word decode is family-
+ * blind (a77 sharingd word 0x7a11 with op=0x1000002 = UL_UNFAIR_LOCK|
+ * ULF_NO_ERRNO stores the owner tid in bits[18:2] = 7812; [fuxi-ulw]'s
+ * COMPARE_AND_WAIT >>1 decode printed 0x3d08 = 2x7812 = artifact, and
+ * tid=7812 appears nowhere in the a77 capture = the holder process was
+ * never named). Only the config-stable head of ull_t is read (owner@0,
+ * key.ulk_addr@8, ulk_task@16, key_type@24); everything past it hides
+ * behind a config-dependent lock member. Owner thread fields ride the same
+ * lock-free snapshot discipline as the thread table; the owner's process is
+ * named by pointer-matching scan_proc's per-snapshot task side table (the
+ * C101 EXPORT_HDRS view blocks the kernel-side bsd chase outright).
+ * key_addr==main_opt cross-checks the decode against the captured x1.
+ * Forks: U-OWNER holder named / U-NULL kernel mirror orphaned (the a35
+ * zero-word face) / U-BAD wev is not the ull (gate is trap==515, so this
+ * would be a real alias, not a mach-wait misfire). */
+/* fuxi(a78): task-identity side table, refilled every snapshot by scan_proc.
+ * [fuxi-ulink] names an owner thread's process by comparing the task POINTER
+ * only. On arm64e struct thread carries no task pointer at all (t_task is
+ * #if __x86_64__ || __arm__); the immutable ot->t_tro->tro_task chain feeds
+ * the match instead. pid/name are captured
+ * safely inside proc_iterate (proc_best_name); the emit side never
+ * dereferences a slot. CONFIG_TASK_MAX=512 bounds the process count. */
+#define FUXI_TASKLIST_MAX 640
+struct fuxi_task_slot {
+	uint64_t task;
+	int pid;
+	char name[20];
+};
+static struct fuxi_task_slot gFuxiTaskList[FUXI_TASKLIST_MAX];
+static unsigned gFuxiTaskListCount;
+static unsigned gUlinkBudget = 6;
+
+static void
+fuxi_ulink_main(struct fuxi_watch_row *wr, unsigned wslot)
+{
+	if (gUlinkBudget == 0u || wr->main_trap != 515 ||
+	    wr->main_wait_ev == 0 || wr->main_opt == 0) {
+		return;
+	}
+	gUlinkBudget--;
+	const uint64_t ullp = wr->main_wait_ev;
+	char db[256];
+	int o;
+	if ((ullp & 7u) != 0 ||
+	    !fuxi_kptr_ok((const volatile void *)(uintptr_t)ullp)) {
+		snprintf(db, sizeof(db), "[fuxi-ulink] %s[%d] ull=0x%llx U-BAD\n",
+		    kWatchedProcs[wslot], wr->pid, (unsigned long long)ullp);
+		fuxi_emit(db);
+		return;
+	}
+	const uint64_t *ull = (const uint64_t *)(uintptr_t)ullp;
+	const uint64_t owner = ull[0];
+	const uint64_t key_addr = ull[1];
+	const uint32_t ktype = (uint32_t)(ull[3] & 0xFFFFFFFFu);
+	o = snprintf(db, sizeof(db),
+	    "[fuxi-ulink] %s[%d] ull=0x%llx key=0x%llx type=%u match=%d",
+	    kWatchedProcs[wslot], wr->pid, (unsigned long long)ullp,
+	    (unsigned long long)key_addr, ktype,
+	    key_addr == wr->main_opt ? 1 : 0);
+	if (o < 0 || o >= (int)sizeof(db) - 48) {
+		fuxi_emit(db);
+		return;
+	}
+	if (owner == 0) {
+		snprintf(db + o, sizeof(db) - (size_t)o, " U-NULL\n");
+	} else if ((owner & 7u) != 0 ||
+	    !fuxi_kptr_ok((const volatile void *)(uintptr_t)owner)) {
+		snprintf(db + o, sizeof(db) - (size_t)o, " owner=0x%llx U-BAD\n",
+		    (unsigned long long)owner);
+	} else {
+		const thread_t ot = (thread_t)(uintptr_t)owner;
+		o += snprintf(db + o, sizeof(db) - (size_t)o,
+		    " U-OWNER otid=%llu ost=0x%x opri=%d owev=0x%llx ocont=0x%llx",
+		    (unsigned long long)ot->thread_id, (unsigned)ot->state,
+		    ot->sched_pri,
+		    (unsigned long long)(uint64_t)ot->wait_event,
+		    (unsigned long long)(uint64_t)ot->continuation);
+		if (o < (int)sizeof(db) - 48) {
+			const uint64_t otask = (uint64_t)(uintptr_t)ot->t_tro->tro_task;
+			unsigned zi;
+			int opid = -1;
+			const char *onm = "?";
+			if (otask != 0) {
+				for (zi = 0; zi < gFuxiTaskListCount; zi++) {
+					if (gFuxiTaskList[zi].task == otask) {
+						opid = gFuxiTaskList[zi].pid;
+						onm = gFuxiTaskList[zi].name;
+						break;
+					}
+				}
+			}
+			snprintf(db + o, sizeof(db) - (size_t)o,
+			    " otask=0x%llx opid=%d onm=%s\n",
+			    (unsigned long long)otask, opid, onm);
+		} else {
+			db[o++] = '\n';
+			db[o] = 0;
+		}
+	}
+	fuxi_emit(db);
+}
+
 static unsigned gThrSeen[FUXI_WATCHED];
 static unsigned gThrRowBudget = 300;
 
@@ -1002,6 +1108,7 @@ fuxi_thr_table(struct fuxi_watch_row *wr, unsigned wslot)
 		    (unsigned long long)wr->thr[i].wev);
 		fuxi_emit(db);
 	}
+	fuxi_ulink_main(wr, wslot);
 }
 
 static void
@@ -1111,6 +1218,13 @@ scan_proc(proc_t p, void *arg)
 	}
 
 	const uint64_t fp_bytes = (pid > 0) ? get_task_phys_footprint(task) : 0ULL;
+	/* fuxi(a78): refill task-identity side table (see fuxi_ulink_main). */
+	if (gFuxiTaskListCount < FUXI_TASKLIST_MAX) {
+		struct fuxi_task_slot *ts = &gFuxiTaskList[gFuxiTaskListCount++];
+		ts->task = (uint64_t)(uintptr_t)task;
+		ts->pid = pid;
+		snprintf(ts->name, sizeof(ts->name), "%s", name != NULL ? name : "?");
+	}
 	const int widx = watched_index(name);
 
 	if (!task_lock_try(task)) {
@@ -1533,6 +1647,7 @@ fuxi_stall_diag_tick(unsigned sec)
 		return;
 	}
 	memset(&gSnap, 0, sizeof(gSnap));
+	gFuxiTaskListCount = 0;
 	gSnap.gen = ++gSnapGen;
 	/* fuxi(a26): per-beat "[fsc] gen=N iterate" retired (instrument-face
 	 * demotion): the [fuxi-snap] header printed right after the iterate

@@ -32,16 +32,41 @@ public:
     }
     bool start(IOService *provider) override {
         if (!IOUserClient::start(provider)) return false;
-        IOLog("[fuxi-camera] FuxiCameraUserClient opened\n");
+        /* fuxi(a78): a77 rode 933 byte-identical open lines - identity-carrying
+         * witness keeps the first 3 + every 512th, so the retry storm counts
+         * itself instead of flooding the console budget. */
+        static uint32_t fuxiCamOpens = 0;
+        const uint32_t no = ++fuxiCamOpens;
+        if (no <= 3 || (no & 0x1FFu) == 0) {
+            IOLog("[fuxi-camera] FuxiCameraUserClient opened #%u\n", no);
+        }
         return true;
     }
     IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                             IOExternalMethodDispatch *, OSObject *, void *) override {
+        /* fuxi(a78): a77 died on -22103 "initial configuration has not
+         * completed" with ZERO method witness - this names which selectors
+         * cameracaptured actually calls (or its absence = the HAL never
+         * reached externalMethod). First 16 + every 512th. */
+        static uint32_t fuxiCamMethods = 0;
+        const uint32_t nm = ++fuxiCamMethods;
+        if (nm <= 16 || (nm & 0x1FFu) == 0) {
+            const uint64_t s0 = (args && args->scalarInputCount >= 1) ? args->scalarInput[0] : 0;
+            const uint64_t s1 = (args && args->scalarInputCount >= 2) ? args->scalarInput[1] : 0;
+            IOLog("[fuxi-camera] extMethod#%u sel=%u s0=0x%llx s1=0x%llx nsc=%u nstruct=%u\n",
+                nm, selector, (unsigned long long)s0, (unsigned long long)s1,
+                (uint32_t)(args ? args->scalarInputCount : 0),
+                (uint32_t)(args ? args->structureInputSize : 0));
+        }
         if (selector == 0) {
             uint32_t sensorId = (args && args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : 0;
             uint32_t modeId = (args && args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 0;
             uint32_t w = 0, h = 0, stride = 0;
-            if (fuxi_cam_stream_start(sensorId, modeId, &w, &h, &stride) != 0) return kIOReturnError;
+            if (fuxi_cam_stream_start(sensorId, modeId, &w, &h, &stride) != 0) {
+                IOLog("[fuxi-camera] extMethod sel=0 stream_start FAILED sensor=%u mode=%u\n",
+                    sensorId, modeId);
+                return kIOReturnError;
+            }
             if (args && args->scalarOutput && args->scalarOutputCount >= 3) {
                 args->scalarOutput[0] = w;
                 args->scalarOutput[1] = h;
@@ -53,6 +78,13 @@ public:
         if (selector == 1) {
             fuxi_cam_stream_stop();
             return kIOReturnSuccess;
+        }
+        /* fuxi(a78): unhandled selectors named, capped - if cameracaptured
+         * is waiting for a selector we never answer, this says which. */
+        static uint32_t fuxiCamBad = 0;
+        if (++fuxiCamBad <= 16) {
+            IOLog("[fuxi-camera] extMethod sel=%u UNHANDLED (bad#%u)\n",
+                selector, fuxiCamBad);
         }
         return kIOReturnBadArgument;
     }

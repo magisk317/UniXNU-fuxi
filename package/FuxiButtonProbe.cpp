@@ -162,6 +162,25 @@ bool setup() {
     if (gPon < 0) {fail(4, -2); return false;}
     int rc = armPeripheral(gPon, kPowerBit | kResinBit);
     if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
+    /* fuxi(a79 K-BTNR): a78 was the first boot in the lineage ever to
+     * fail the arm (step=5 error=2 out of the read-modify-write) and
+     * the plain `return` in buttonsThread then cost the whole boot its
+     * power key, the stall-exit bell, the fastboot seat and the vol-down
+     * leg (a78 log: zero armed/press rows, wake-census buttons=+0, the
+     * owner could not lock the screen). No code on this path changed
+     * between a72..a78, so treat the one observed shape as a bring-up
+     * race against SPMI arbiter readiness and settle-retry the ARMING
+     * only: armPeripheral is read-modify-write idempotent, the rest of
+     * setup() stays single-pass (the SPI attach below must never run
+     * twice). Same 250 ms settle shape as the proven kIOReturnNotReady
+     * loop in this file; 40 tries = 10 s. The per-attempt witness line
+     * keeps a deterministic failure reportable instead of silent. */
+    for (unsigned artries = 1; rc && artries <= 40; ++artries) {
+        printf("[fuxi-buttons] arm retry %u/40 rc=%d\n", artries, rc);
+        IOSleep(250);
+        rc = armPeripheral(gPon, kPowerBit | kResinBit);
+        if (!rc && gGpio >= 0) rc = armPeripheral(gGpio, kGpioBit);
+    }
     if (rc) {fail(5, rc); return false;}
     // PDC pin 1: level high, enabled.
     const uint32_t pdcVersion = gPdc.va[kPdcVersion / 4];
