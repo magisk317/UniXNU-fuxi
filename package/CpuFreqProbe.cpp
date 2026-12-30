@@ -1279,8 +1279,8 @@ extern "C" void fuxi_cpufreq_wake(void) {
 }
 
 extern "C" void sheng_cpufreq_probe(void) {
-    unsigned mode = 0, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;
-    unsigned boostEn = 0, boostMaxC = 68, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;
+    unsigned mode = 4, capMHz = 0, minMHz = 0, eMinMHz = 768, boostMs = 200, frameMs = 180, framePct = 50, primeFramePct = 100, hidBoost = 1;  // boot-args bake 2026-12-30: cpufreq=4 in mode (the boot arg overrides)
+    unsigned boostEn = 1, boostMaxC = 68, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;  // boot-args bake 2026-12-30: cpufreq-boost=1 in boostEn (the boot arg overrides)
     PE_parse_boot_argn("cpufreq", &mode, sizeof(mode));
     PE_parse_boot_argn("cpufreq-cap", &capMHz, sizeof(capMHz));
     PE_parse_boot_argn("cpufreq-min", &minMHz, sizeof(minMHz));

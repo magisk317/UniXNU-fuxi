@@ -209,6 +209,14 @@ kernel_args = [
   # legacy-display script). The command line keeps debug legs, recovery legs
   # and tuning knobs only. Explicit boot args still override every frozen
   # default (all 30 sites parse the command line after the baked init).
+  # boot-args bake batch (owner ruling 2026-12-30): 10 more production capability
+  # args retire into code defaults (gpu-power, dpu, dpu-scanout, wifi, thermal,
+  # cpufreq, cpufreq-boost, fuxi-touch, buttons, fuxi-hwdt); every site keeps its
+  # command-line override. Withdrawn from the bake pool: fb-gpu and fb-bgra
+  # (core-component / generated-asset consumers), native-ufs-root, data-persist
+  # and log-reserve (core-side consumers), offline-key-events (poison name),
+  # vermeer-root-partition (pre-push guard), appsync and fuxi-no-appleid-fix
+  # (patch-series gates).
   "debug=0x14e",
   "use_contiguous_hint=0",
   "kt_fixed_zones=120",
@@ -226,21 +234,18 @@ kernel_args = [
   # overlaps the root image" -> disk2 never ready -> write-refuser APFS flood +
   # "Failed to open swap file 30" (a9 census 2026-12-28).
   "log-reserve=320",
-  # era alignment (goal#2): the switchover bake FUXI_HWDT_SECS_BAKE=20 arms the
-  # Gunyah bite every boot (a9 proof: "Gunyah watchdog armed ... bite after 20 s"
-  # at line 946 with no such arg). The era daily line carries fuxi-hwdt=0: owner
-  # ruling says panic-on-panel is the terminal state, no auto fastboot (continuation33
-  # ax5); ctl REBOOT-FASTBOOT already owns recovery on this lineage. secs<5 returns
-  # before arming, so the stall-watch/panic-bite path is off too.
-  "fuxi-hwdt=0",
+  # fuxi-hwdt: boot-args bake 2026-12-30 retires the arg; FUXI_HWDT_SECS_BAKE now
+  # bakes the era daily un-armed stance (0 = module compiled out). History: the
+  # switchover bake FUXI_HWDT_SECS_BAKE=20 armed the Gunyah bite every boot (a9
+  # proof: "Gunyah watchdog armed ... bite after 20 s" at line 946 with no such
+  # arg), so the era daily line carried fuxi-hwdt=0 because the owner ruling says
+  # panic-on-panel is the terminal state, no auto fastboot (continuation33 ax5);
+  # ctl REBOOT-FASTBOOT already owns recovery on this lineage.
   "-apfs_shared_datavolume",
   "vm_compressor=2",
   "offline-key-events=1",
-  "gpu-power=9",
   "fb-gpu=1",
   "fb-bgra=1",
-  "dpu=2",
-  "dpu-scanout=2",
   # "usb=1",  # swapped out for the QUD debug console boot (single DWC3 owner); restore when usbmux is wanted (run9 boot.img kept as boot.img.run9)
   "qcom-usb-debug=1",
   # fuxi(100): with knife-99 enumerating QUD on cold boots (t104/t105),
@@ -252,15 +257,9 @@ kernel_args = [
   # all legs installed. Bluetooth pays the bytes: -12 +11, joined 999.
   "qcom-usb-ctl=1",
   "fuxi-sbu=1",
-  "fuxi-touch=4",
-  "buttons=1",
   "stall-exit=1",
   "probe-fleet=1",   # ax10: replay era leg-fleet launch when the legacy display never published
-  "wifi=5",
-  "thermal=1",
   # thermal-ms=200 and cpufreq-boost-max-c=75 dropped: match driver defaults, keeping headroom for optional usb_debug
-  "cpufreq=4",
-  "cpufreq-boost=1",
   "thid_should_crash=0",
   # a58: jailbreak-equivalent switch (org fuxi parity, org/main kernel_args).
   # Gates fuxi-appsync-user-trust.patch (boot-lifetime user-app CDHash trust =

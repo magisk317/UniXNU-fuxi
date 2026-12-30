@@ -488,8 +488,9 @@ extern "C" int fuxi_buttons_sleep_should_wake(void) {
 }
 
 extern "C" void fuxi_buttons_probe(void) {
-    unsigned enabled = 0;
-    if (!PE_parse_boot_argn("buttons", &enabled, sizeof enabled) || enabled != 1 || native_buttons_stats[0]) return;
+    unsigned enabled = 1;  // boot-args bake 2026-12-30: buttons=1 (the boot arg overrides; buttons=0 opts out)
+    PE_parse_boot_argn("buttons", &enabled, sizeof enabled);
+    if (enabled != 1 || native_buttons_stats[0]) return;
     native_buttons_stats[0] = 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

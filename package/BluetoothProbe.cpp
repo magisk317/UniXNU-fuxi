@@ -451,7 +451,7 @@ void worker(void *,wait_result_t) {
     int e=qbt_transport_init(&transport);if(e){native_bluetooth_stats[0]=3;printf("[bluetooth] transport init %d\n",e);return;}
     while(native_gpu_addon_stage<1)waitUntil(nullptr,nowNs(nullptr)+10000000ULL);
     /* Wi-Fi settles WLAN_EN and the shared supplies first; its failure stage is negative. */
-    unsigned wifi=0;PE_parse_boot_argn("wifi",&wifi,sizeof(wifi));
+    unsigned wifi=5;PE_parse_boot_argn("wifi",&wifi,sizeof(wifi));  // boot-args bake 2026-12-30: wifi=5 (the boot arg overrides)
     if(wifi>=2) {
         uint64_t end=nowNs(nullptr)+15000000000ULL;
         while(nowNs(nullptr)<end) {

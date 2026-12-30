@@ -160,7 +160,7 @@ volatile uint32_t native_gpu_probe_done;
 namespace {
 unsigned mode() {
     static unsigned cached = ~0u;
-    if (cached == ~0u) {unsigned m = 0; PE_parse_boot_argn("gpu-power", &m, sizeof m); cached = m > 9 ? 9 : m;}
+    if (cached == ~0u) {unsigned m = 9; PE_parse_boot_argn("gpu-power", &m, sizeof m); cached = m > 9 ? 9 : m;}  // boot-args bake 2026-12-30: gpu-power=9 default lives here; the boot arg still overrides.
     return cached;
 }
 void delayUs(void *, unsigned us) {IODelay(us);}
@@ -2376,7 +2376,7 @@ void gmuPrerequisites(const gpb_result &r) {
 }
 void probeThread(void *, wait_result_t) {
     registerExecObserver();
-    unsigned mode = 0;
+    unsigned mode = 9;  // boot-args bake 2026-12-30: gpu-power=9 (the boot arg overrides below)
     PE_parse_boot_argn("gpu-power", &mode, sizeof mode);
     {unsigned us = 0; if (PE_parse_boot_argn("gpu-pause-us", &us, sizeof us) && us >= 20 && us <= 100000) gPauseUs = us;}
     if (mode > 9) mode = 9;
@@ -2423,8 +2423,9 @@ extern "C" void fuxi_gpu_dcvs_wake(void) {
 }
 
 extern "C" void sheng_gpu_power_probe(void) {
-    unsigned mode = 0;
-    if (!PE_parse_boot_argn("gpu-power", &mode, sizeof mode) || !mode || native_gpu_power_stage) return;
+    unsigned mode = 9;  // boot-args bake 2026-12-30: gpu-power=9 (the boot arg overrides; gpu-power=0 opts out)
+    PE_parse_boot_argn("gpu-power", &mode, sizeof mode);
+    if (!mode || native_gpu_power_stage) return;
     native_gpu_power_stage = 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(probeThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);

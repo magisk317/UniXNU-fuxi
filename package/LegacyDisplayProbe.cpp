@@ -1782,7 +1782,7 @@ void native_legacy_display_late_probe(void) {
                         native_legacy_display_checkpoint();
                         // Start SM8550 TSENS thermal sampler and 3-domain EPSS CPU/L3/LPDDR5X governor before GPU & launchd.
                         {
-                            unsigned dpuMode = 0, dpuScanout = 0;
+                            unsigned dpuMode = 2, dpuScanout = 2;  // boot-args bake 2026-12-30: dpu=2 / dpu-scanout=2 on the display-boot path (the boot args override)
                             PE_parse_boot_argn("dpu", &dpuMode, sizeof(dpuMode));
                             PE_parse_boot_argn("dpu-scanout", &dpuScanout, sizeof(dpuScanout));
                             if (dpuMode || dpuScanout) {
@@ -1859,7 +1859,7 @@ void native_legacy_display_late_probe(void) {
     unsigned legsEarly = 0;
     if (PE_parse_boot_argn("probe-fleet", &legsEarly, sizeof legsEarly) && legsEarly == 1) {
         printf("[fuxi-legs] display-failure path: launching era leg fleet\n");
-        unsigned dpuMode = 0, dpuScanout = 0;
+        unsigned dpuMode = 2, dpuScanout = 2;  // boot-args bake 2026-12-30: dpu=2 / dpu-scanout=2 on the probe-fleet-gated path (the boot args override)
         PE_parse_boot_argn("dpu", &dpuMode, sizeof dpuMode);
         PE_parse_boot_argn("dpu-scanout", &dpuScanout, sizeof dpuScanout);
         if (dpuMode || dpuScanout) {

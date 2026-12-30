@@ -607,8 +607,9 @@ extern "C" int fuxi_touch_sleep_should_wake(void) {
 }
 
 extern "C" void native_touch_probe(void) {
-    unsigned stage = 0;
-    if (!PE_parse_boot_argn("fuxi-touch", &stage, sizeof stage) || stage < 1 || native_touch_stage_req) return;
+    unsigned stage = 4;  // boot-args bake 2026-12-30: fuxi-touch=4 (the boot arg overrides; fuxi-touch=0 opts out)
+    PE_parse_boot_argn("fuxi-touch", &stage, sizeof stage);
+    if (stage < 1 || native_touch_stage_req) return;
     if (stage > 4) stage = 4;
     native_touch_stage_req = stage;
     thread_t thread = nullptr;

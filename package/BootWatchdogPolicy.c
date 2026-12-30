@@ -21,7 +21,7 @@
 // knife-165 (B1 import, owner-approved 2026-12-27): Gunyah hwdt round knobs. All-zero = code
 // absent at compile time (kernel byte-identity preserved). Tagged armed rounds flip SECS_BAKE
 // to the bite seconds (e.g. 20); boot-args stay frozen in every bake (PE_parse stays optional).
-#define FUXI_HWDT_SECS_BAKE 20  // knife-171d (t149 ride, owner-approved 2026-12-27): arm per 165a recipe (Gunyah bite 20s; STALL and BOX bakes stay 0); knife-166 deep-sleep caveat accepted by owner for this round
+#define FUXI_HWDT_SECS_BAKE 0  // boot-args bake 2026-12-30: era daily stance is un-armed (the board line used to carry fuxi-hwdt=0 over a 20 bake; the arg retires and the bake carries the era shape directly, module compiled out). Tagged armed rounds flip this to the 165a recipe (Gunyah bite 20s, knife-171d owner-approved 2026-12-27; STALL and BOX bakes stay 0; knife-166 deep-sleep caveat stays owner-accepted).
 #define FUXI_HWDT_STALL_BAKE 0
 #define FUXI_HWDT_BOX 0
 #if FUXI_HWDT_SECS_BAKE
