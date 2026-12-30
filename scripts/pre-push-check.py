@@ -104,7 +104,7 @@ def check_configs():
                 raise CheckFailure(f'Invalid manifest entry {name} in {mf}')
 
     if profile.get('adt', {}).get('product', {}).get('audio', {}).get('u32', {}).get('acoustic-id') != 8023:
-        raise CheckFailure('profile.toml must set [adt.product.audio.u32] acoustic-id = 8023 (only AID8023 exists in V57AP 24A446 Tunings)')
+        raise CheckFailure('profile.toml must set [adt.product.audio.u32] acoustic-id = 8023 (the V57AP Tunings only carry AID8023)')
     if profile.get('adt', {}).get('product', {}).get('haptics', {}).get('u32', {}).get('closed-loop') != 1:
         raise CheckFailure('profile.toml must set [adt.product.haptics.u32] closed-loop = 1 for CoreHaptics/Actuator support')
 

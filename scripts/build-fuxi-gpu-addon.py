@@ -29,11 +29,10 @@ from pathlib import Path
 # (141-80967-106.dmg), same signature shape -- Format=bundle with Mach-O thin (arm64e),
 # flags=0x2(adhoc), Signature=adhoc, TeamIdentifier=not set, Identifier=apple.timed.PeerTimeSyncPlugin,
 # Page size=4096; CDHash=96eb25005a71803df94cee70294dd0d9dfdeb086 (binary sha256=
-# f8fe3017af91d2dfa115e1956551ddb64158223dc14aa3fc2992714a859031ea). Both generations' hashes
-# stay in the tuple: it is trust-append material (sorted, deduped), and a stale-generation
-# cdhash in a trust cache is inert -- it names content that no longer ships.
+# f8fe3017af91d2dfa115e1956551ddb64158223dc14aa3fc2992714a859031ea). Era cleanup
+# 2026-12-30: the 24A446-era cdhash entry was retired with its generation (git
+# history keeps it); the tuple carries current-generation trust-append material only.
 ADHOC_OS_BINARY_CDHASHES = (
-    '3acb9971aec4cc4598e196fa9212151734b94dc6',  # 24A446 PeerTimeSyncPlugin
     '96eb25005a71803df94cee70294dd0d9dfdeb086',  # 24C101 PeerTimeSyncPlugin
 )
 

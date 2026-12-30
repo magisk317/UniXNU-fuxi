@@ -13,11 +13,11 @@ import sys
 
 DEVICE = Path(__file__).resolve().parents[1]
 
-# Version-locked usr/sbin/bluetoothd patch (24A446 and 24C101, dispatched by
+# Version-locked usr/sbin/bluetoothd patch (24C101, dispatched by
 # binary sha256 below) for standard BT 5.0
 # HCI_LE_Extended_Advertising_Report (0x3E/0x0D) primary advertising channel decoding:
-# _HCIEventHandler_ExtendedAdvertisingReport (LE_Events.c @ 0x1000b61dc..0x1000b61e8
-# on 24A446, 0x1000b759c..0x1000b75a8 on 24C101)
+# _HCIEventHandler_ExtendedAdvertisingReport (LE_Events.c @ 0x1000b759c..0x1000b75a8
+# on 24C101)
 # subtracts 0x50 from (legacy_event_type + ((Event_Type >> 8 & 0x3f) << 4)), assuming
 # Apple's Broadcom vendor bits 8..13 encode channel {5, 6, 7} -> {0, 1, 2} (Ch 37..39).
 # Standard BT 5.0 controllers (WCN7850) leave reserved Event_Type[13:8] == 0, causing
@@ -28,9 +28,6 @@ DEVICE = Path(__file__).resolve().parents[1]
 IOS27_EXT_ADV_VECTORS = {
     # Version-locked usr/sbin/bluetoothd builds, keyed by binary sha256:
     # context VA (4-word sequence head) -> ext-adv patch VA (the sub #0x50 word).
-    # ios-27.0.1-24A446 (13092096 bytes):
-    'cfd94854d0a2efd3ca4a2de6e55349f43fd0d274a4b8bfa9937f29d9f7208cb1':
-        (0x1000b61dc, 0x1000b61e4),
     # ios-27.3.1-24C101 (13176608 bytes): the 4-word sequence is byte-identical
     # and occurs exactly once per generation (AU scan 2026-12-27, both binaries);
     # the event handler moved +0x13c0, sequence and sub #0x50 shape unchanged.
