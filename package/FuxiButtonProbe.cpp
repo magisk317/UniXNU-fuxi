@@ -24,6 +24,8 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 extern "C" void fuxi_cpufreq_display_power(bool on);
 extern "C" void fuxi_gpu_display_power(bool on);
 extern "C" void fuxi_wifi_display_power(bool on);
+extern "C" bool fuxi_flash_available(void);
+extern "C" int fuxi_flash_set_torch(uint32_t level_milli);
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
@@ -44,6 +46,8 @@ Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
 br_arbiter gArb;
 // stall-exit=1 (board.toml): a held VolDown or a stalled boot resets into fastboot without a key press.
 bool gStallExit = false;
+// fuxi(b2 T1): torch toggle state driven by the VolUp-held gesture below.
+bool gTorchOn = false;
 int gPon = -1, gGpio = -1;
 uint32_t gApids;
 volatile uint32_t gEvents;
@@ -406,6 +410,26 @@ void buttonsThread(void *, wait_result_t) {
                     const uint64_t held = nowNs() - now;
                     if (!(pressed() & kReportVolumeDown)) break;
                     if (held >= 7000000000ULL) requestBootloader("vol-down held 7s");
+                }
+            }
+            if (newlyPressed & kReportVolumeUp) {
+                /* fuxi(b2 T1): VolUp held 3 s toggles the PM8550 torch. Hardware-path
+                 * proof for B1: R281 rode showed the userland torch wiring never
+                 * reached QcomPmicFlash (zero extMethod), so this gesture bypasses
+                 * userland and drives the probe-proven FuxiFlashProbe gDev directly.
+                 * Release cancels; the fire happens exactly once per hold. */
+                for (;;) {
+                    IOSleep(250);
+                    const uint64_t held = nowNs() - now;
+                    if (!(pressed() & kReportVolumeUp)) break;
+                    if (held >= 3000000000ULL) {
+                        const bool wantOn = !gTorchOn;
+                        const int rc = fuxi_flash_set_torch(wantOn ? 500u : 0u);
+                        if (!rc) gTorchOn = wantOn;
+                        printf("[fuxi-buttons] vol-up held 3s: torch %s rc=%d avail=%d\n",
+                               wantOn ? "ON(500)" : "OFF", rc, fuxi_flash_available() ? 1 : 0);
+                        break;
+                    }
                 }
             }
             last = mask;

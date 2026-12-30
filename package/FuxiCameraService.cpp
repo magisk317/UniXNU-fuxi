@@ -89,6 +89,10 @@ public:
         return kIOReturnBadArgument;
     }
     IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override {
+        static uint32_t camMaps = 0;
+        if (++camMaps <= 16) {
+            IOLog("[fuxi-camera] clientMemoryForType #%u type=%u\n", camMaps, (uint32_t)type);
+        }
         if (type != 0 || !memory) return kIOReturnBadArgument;
         IOBufferMemoryDescriptor *buf = fuxi_cam_get_dma_buf();
         if (!buf) return kIOReturnNotReady;
@@ -134,6 +138,14 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
+        /* fuxi(b2): does ANY userland touch our torch convention at all? B1 rode
+         * showed the HAL opening the user client but calling no method. */
+        static uint32_t camSetProps = 0;
+        if (++camSetProps <= 16) {
+            OSNumber *lvl = OSDynamicCast(OSNumber, dict->getObject("fuxi-torch-level"));
+            IOLog("[fuxi-camera] setProperties #%u n=%u fuxi-torch-level=%d\n", camSetProps,
+                  (uint32_t)dict->getCount(), lvl ? (int)lvl->unsigned32BitValue() : -1);
+        }
         if (OSNumber *lvl = OSDynamicCast(OSNumber, dict->getObject("fuxi-torch-level"))) {
             uint32_t level = lvl->unsigned32BitValue();
             if (level > 1000u) level = 1000u;
