@@ -267,6 +267,7 @@ struct fuxi_watch_row {
 		uint64_t lr;
 		uint64_t fp;
 		uint64_t wev;
+		uint64_t msg;    /* fuxi(a100) J2: saved x0 = this thread's msg buffer VA */
 		unsigned w;      /* 1 = saved reg1 matches main's contended uaddr */
 	} thr[FUXI_THR_MAX];
 	unsigned thr_n;
@@ -1458,6 +1459,248 @@ fuxi_ulink_wq(thread_t ot, const char *pn, int pid)
 	}
 }
 
+/* fuxi(a100) J1: decoupled trap=515 ulock-holder census. The a92 K-ANYWAIT
+ * scan (fuxi_ulink_main) only speaks through fuxi_thr_table's gate - three
+ * fixed names AND seen-sightings #1/#9 only - so a 515 park in any other
+ * watched process, or a role flip after sighting #9, rides invisible (a99
+ * R283: the tuple axis demoted precisely because observation was gated).
+ * Generalize per house doctrine: run every snapshot for EVERY watched row;
+ * scan wr->thr[] (filled by this beat's walk) for ANY thread with
+ * trap==515 and a non-zero wait event; decode the wait word exactly the
+ * a78/a92 U-OWNER way (ull[0] = owner thread; cross-task holders get the
+ * a92 otask/opid/onm tail through gFuxiTaskList). Noise control is the a26
+ * change-gate: one emission per (proc,tid,owner,otrap,bad) CHANGE, gate
+ * tables live OUTSIDE gSnap (66b lesson: streaks inside gSnap die at the
+ * per-snapshot memset), and the per-boot cap rides the line as
+ * cap=<remaining>. No unconditional hot-path print: the beat on a frozen
+ * tuple burns nothing.
+ * J2 rides the same scan: when the holder itself parks on mach-receive
+ * (otrap==-47) and lives in this task (ohit=1), read its 24-byte
+ * user-space mach_msg header from the saved-x0 msg VA (thr[].msg - the
+ * same provenance as the -47 rpc line's main_msg) with vm_map_read_user
+ * off the task lock (the 2654 rpc reader and 55a precedent). Layout
+ * pinned by osfmk/mach/message.h mach_msg_user_header_t
+ * (xnu_static_assert_struct_size(..., 24), message.h:663-671): all-six
+ * natural_t/integral slots bits@0 size@4 remote@8 local@12 voucher@16
+ * id@20 (typedefs message.h:230-232). Failure legs self-report: rc=-1
+ * no msg VA recorded, rc=-2 not a user VA, rc=-3 vm_map_read_user failed
+ * (kr= carries the raw code), rc=-4 no map, rc=-5 read budget spent.
+ * gUrecvBudget bounds the vm reads; the emission rides J1's change gate
+ * (a U-RECV line is printed only with the U-515 line whose holder tuple
+ * changed - the gate cannot see the header itself; never bare per-beat). */
+struct fuxi_c515_gate {
+	uint64_t tid;
+	uint64_t owner;
+	int64_t otrap;
+	uint8_t bad;	/* 1 = ulock word failed the kptr gate */
+	uint8_t used;
+};
+static struct fuxi_c515_gate gC515Gate[FUXI_WATCHED][4];
+static unsigned gC515Budget = 24;
+static unsigned gUrecvBudget = 8;
+static unsigned gUrecvCutFired;
+
+static void
+fuxi_c515_census(struct fuxi_watch_row *wr, unsigned wslot, task_t task)
+{
+	const char *pn = kWatchedProcs[wslot];
+	unsigned thi;
+
+	for (thi = 0; thi < wr->thr_n; thi++) {
+		const uint64_t ullp = wr->thr[thi].wev;
+		unsigned gi;
+		struct fuxi_c515_gate *gs = NULL;
+		uint64_t owner = 0, otid = 0, otask = 0, muva = 0;
+		int64_t otrap = 0;
+		int opid = -1, ohit = 0, oi = -1, bad = 0;
+		const char *onm = "?";
+		char db[320];
+		int o;
+
+		if (wr->thr[thi].trap != 515 || ullp == 0) {
+			continue;
+		}
+		if ((ullp & 7u) != 0 ||
+		    !fuxi_kptr_ok((const volatile void *)(uintptr_t)ullp)) {
+			bad = 1;
+		} else {
+			const uint64_t *ull =
+			    (const uint64_t *)(uintptr_t)ullp;
+
+			owner = ull[0];
+			if (owner == 0) {
+				/* U-NULL shape: no holder recorded (a92). */
+			} else if ((owner & 7u) != 0 ||
+			    !fuxi_kptr_ok(
+			    (const volatile void *)(uintptr_t)owner)) {
+				bad = 1;
+			} else {
+				const thread_t ot =
+				    (thread_t)(uintptr_t)owner;
+				unsigned t2;
+
+				otid = ot->thread_id;
+				for (t2 = 0; t2 < wr->thr_n; t2++) {
+					if (wr->thr[t2].tid == otid) {
+						ohit = 1;
+						oi = (int)t2;
+						otrap = wr->thr[t2].trap;
+						break;
+					}
+				}
+				if (ohit == 0) {
+					/* cross-task holder: name the
+					 * process the a92 tail does. */
+					unsigned zi;
+
+					otask = (uint64_t)(uintptr_t)
+					    ot->t_tro->tro_task;
+					for (zi = 0; zi < gFuxiTaskListCount;
+					    zi++) {
+						if (gFuxiTaskList[zi].task
+						    == otask) {
+							opid =
+							    gFuxiTaskList[zi].pid;
+							onm =
+							    gFuxiTaskList[zi].name;
+							break;
+						}
+					}
+				}
+			}
+		}
+		/* a26 change gate: one row per (tid,owner,otrap,bad) change. */
+		for (gi = 0; gi < 4u; gi++) {
+			if (gC515Gate[wslot][gi].used &&
+			    gC515Gate[wslot][gi].tid == wr->thr[thi].tid) {
+				gs = &gC515Gate[wslot][gi];
+				break;
+			}
+		}
+		if (gs != NULL && gs->owner == owner && gs->otrap == otrap &&
+		    gs->bad == (uint8_t)bad) {
+			continue;	/* frozen tuple: beat stays silent */
+		}
+		if (gC515Budget == 0u) {
+			return;	/* capped: census stays silent */
+		}
+		gC515Budget--;
+		if (gs == NULL) {
+			for (gi = 0; gi < 4u; gi++) {
+				if (!gC515Gate[wslot][gi].used) {
+					gs = &gC515Gate[wslot][gi];
+					break;
+				}
+			}
+			if (gs == NULL) {
+				gs = &gC515Gate[wslot][0]; /* full: recycle */
+			}
+			gs->used = 1;
+		}
+		gs->tid = wr->thr[thi].tid;
+		gs->owner = owner;
+		gs->otrap = otrap;
+		gs->bad = (uint8_t)bad;
+		o = snprintf(db, sizeof(db), "[fuxi-ulink] U-515 proc=%s[%d] "
+		    "tid=%llu ulock=0x%llx ohit=%d otid=%llu otrap=%lld "
+		    "cap=%u", pn, wr->pid,
+		    (unsigned long long)wr->thr[thi].tid,
+		    (unsigned long long)ullp, ohit,
+		    (unsigned long long)otid, (long long)otrap,
+		    gC515Budget);
+		if (o > 0 && o < (int)sizeof(db) - 96) {
+			if (bad != 0) {
+				o += snprintf(db + o, sizeof(db) - (size_t)o,
+				    " ullbad=1 owner=0x%llx",
+				    (unsigned long long)owner);
+			}
+			if (ohit == 0 && otask != 0) {
+				o += snprintf(db + o, sizeof(db) - (size_t)o,
+				    " otask=0x%llx opid=%d onm=%s",
+				    (unsigned long long)otask, opid, onm);
+			}
+		}
+		snprintf(db + (o > 0 ? o : 0),
+		    sizeof(db) - (size_t)(o > 0 ? o : 0), "\n");
+		fuxi_emit(db);
+		if (ohit == 0 || otrap != -47 || oi < 0) {
+			continue;
+		}
+		/* J2: decode the parked receiver's in-flight user header. */
+		muva = wr->thr[oi].msg;
+		if (muva == 0) {
+			snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV "
+			    "proc=%s[%d] otid=%llu rc=-1 no-imh\n",
+			    pn, wr->pid, (unsigned long long)otid);
+			fuxi_emit(db);
+			continue;
+		}
+		if (muva >= 0x8000000000ull) {
+			snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV "
+			    "proc=%s[%d] otid=%llu muva=0x%llx "
+			    "rc=-2 bad-va\n", pn, wr->pid,
+			    (unsigned long long)otid,
+			    (unsigned long long)muva);
+			fuxi_emit(db);
+			continue;
+		}
+		if (gUrecvBudget == 0u) {
+			if (gUrecvCutFired == 0u) {
+				gUrecvCutFired = 1u;
+				snprintf(db, sizeof(db), "[fuxi-ulink] "
+				    "U-RECV proc=%s[%d] otid=%llu "
+				    "rc=-5 budget\n", pn, wr->pid,
+				    (unsigned long long)otid);
+				fuxi_emit(db);
+			}
+			continue;
+		}
+		{
+			struct {
+				uint32_t bits;
+				uint32_t size;
+				uint32_t dest;
+				uint32_t local;
+				uint32_t voucher;
+				uint32_t id;
+			} h;
+			vm_map_t rmap = get_task_map_reference(task);
+			kern_return_t kr;
+
+			if (rmap == NULL) {
+				snprintf(db, sizeof(db), "[fuxi-ulink] "
+				    "U-RECV proc=%s[%d] otid=%llu "
+				    "muva=0x%llx rc=-4 no-map\n",
+				    pn, wr->pid, (unsigned long long)otid,
+				    (unsigned long long)muva);
+				fuxi_emit(db);
+				continue;
+			}
+			gUrecvBudget--;
+			kr = vm_map_read_user(rmap,
+			    (vm_map_address_t)muva, &h, sizeof(h));
+			vm_map_deallocate(rmap);
+			if (kr != KERN_SUCCESS) {
+				snprintf(db, sizeof(db), "[fuxi-ulink] "
+				    "U-RECV proc=%s[%d] otid=%llu "
+				    "muva=0x%llx rc=-3 vmread-fail kr=%d\n",
+				    pn, wr->pid, (unsigned long long)otid,
+				    (unsigned long long)muva, (int)kr);
+				fuxi_emit(db);
+				continue;
+			}
+			snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV "
+			    "proc=%s[%d] otid=%llu muva=0x%llx size=%u "
+			    "rport=0x%x lport=0x%x id=0x%x rc=0\n",
+			    pn, wr->pid, (unsigned long long)otid,
+			    (unsigned long long)muva,
+			    (unsigned)h.size, (unsigned)h.dest,
+			    (unsigned)h.local, (unsigned)h.id);
+			fuxi_emit(db);
+		}
+	}
+}
+
 /* fuxi(a81) K-PEERQ: name WHO HOLDS the request the wedged worker never got
  * a reply to. a80 locked the shape: the holder tid parks on a direct port
  * waitq (wqt=3) with kmc==0 - the reply-wait form. The request sharingd
@@ -2140,6 +2383,16 @@ fuxi_ulink_rphold(ipc_port_t wedged, const char *pn, int pid,
 
 static unsigned gThrSeen[FUXI_WATCHED];
 static unsigned gThrRowBudget = 300;
+/* fuxi(a100) J3: the seen==1 sighting captures a just-launched
+ * process (a99 sharingd rode n=1 seen=1 while [fuxi-ui] counted
+ * thr=3-4: the table was never truncated - the dump TIMING was.
+ * seen==9 may never come before a capture ends. The late pass
+ * guarantees one mature-state dump per watched proc at t>=300s;
+ * rows ride the shared gThrRowBudget (cut line self-reports).
+ * State lives OUTSIDE gSnap: late flags inside the snapshot row
+ * would die at the per-beat memset (66b lesson). */
+static unsigned gThrLate[FUXI_WATCHED];
+static unsigned gFuxiLastSec;
 
 static void
 fuxi_thr_table(struct fuxi_watch_row *wr, unsigned wslot)
@@ -2149,17 +2402,28 @@ fuxi_thr_table(struct fuxi_watch_row *wr, unsigned wslot)
 	 * captured (watched since a73) but never shown; the SharingServices endpoint
 	 * is served by a NON-main thread and main sits trap=515 at cpu=0 forever,
 	 * so [fuxi-top] (CPU-active samples) structurally cannot see the stall. */
-	if (strcmp(pn, "launchd") != 0 && strcmp(pn, "backboardd") != 0 &&
+	/* fuxi(a100) J3: the t>=300 late pass speaks for EVERY
+	 * watched name, once per boot; early legs keep the a77
+	 * three-name + sightings 1/9 shape (positive control).
+	 */
+	const int late = (gFuxiLastSec >= 300 && gThrLate[wslot] == 0);
+
+	if (!late && strcmp(pn, "launchd") != 0 &&
+	    strcmp(pn, "backboardd") != 0 &&
 	    strcmp(pn, "sharingd") != 0) {
 		return;
 	}
 	gThrSeen[wslot]++;
-	if (gThrSeen[wslot] != 1 && gThrSeen[wslot] != 9) {
+	if (gThrSeen[wslot] != 1 && gThrSeen[wslot] != 9 && !late) {
 		return;
 	}
+	if (late != 0) {
+		gThrLate[wslot] = 1;	/* one-shot per proc per boot */
+	}
 	char db[256];
-	snprintf(db, sizeof(db), "[fuxi-thr] %s[%d] n=%u seen=%u base=0x%llx\n",
-	    pn, wr->pid, wr->thr_n, gThrSeen[wslot],
+	snprintf(db, sizeof(db), "[fuxi-thr] %s[%d] n=%u seen=%u "
+	    "late=%d base=0x%llx\n",
+	    pn, wr->pid, wr->thr_n, gThrSeen[wslot], late,
 	    (unsigned long long)wr->exec_base);
 	fuxi_emit(db);
 	for (unsigned i = 0; i < wr->thr_n; i++) {
@@ -2502,6 +2766,7 @@ scan_proc(proc_t p, void *arg)
 				wr->thr[ti].lr = lr;
 				wr->thr[ti].fp = fp;
 				wr->thr[ti].wev = wait_ev;
+				wr->thr[ti].msg = msg;
 				wr->thr[ti].w = (visited > 1 && wr->main_trap == 515 &&
 				    wr->main_opt != 0 && opt == wr->main_opt) ? 1u : 0u;
 			}
@@ -2706,6 +2971,12 @@ scan_proc(proc_t p, void *arg)
 			}
 		}
 	}
+	/* fuxi(a100) J1+J2: decoupled 515 census + parked-receiver
+	 * decode: every watched row, every beat (change-gated and
+	 * budget-capped inside - no unconditional emission). */
+	if (wr) {
+		fuxi_c515_census(wr, (unsigned)widx, task);
+	}
 	if (space) {
 		is_release(space);
 	}
@@ -2748,6 +3019,7 @@ fuxi_stall_diag_tick(unsigned sec)
 	if (__atomic_exchange_n(&gSnapBusy, 1, __ATOMIC_ACQUIRE)) {
 		return;
 	}
+	gFuxiLastSec = sec;	/* fuxi(a100) J3: tick clock */
 	memset(&gSnap, 0, sizeof(gSnap));
 	gFuxiTaskListCount = 0;
 	gSnap.gen = ++gSnapGen;
@@ -2991,6 +3263,157 @@ char db[1024]; /* fuxi(a41): retired windows, back to 1024 */
 					    (unsigned)w->rdesc_lname,
 					    w->rdesc_sname);
 					fuxi_emit(db);
+				/* fuxi(a99) K-REPLY-OWNER: a98 closed the stuck-port identity
+				 * (SI_SELF: the dead letter presses on sharingd's own unlabelled
+				 * private port, wmade=73 svc=). The next axis is the REPLY path:
+				 * whose receive right does the parked message's msgh_local_port
+				 * hold? reply==send means the sender parked on a self-addressed
+				 * reply right (SI_SELF_REPLY); otherwise the owner task crosswalked
+				 * below is who owes the reply. Same lock-free doctrine as the
+				 * whole rdesc face: FUXI_RAW strip + fuxi_kptr_ok gate +
+				 * fuxi_port_owner_name (a94 self-reports its gate code) + the
+				 * ctx/ispl self-verify ladder for a service label. One row per
+				 * distinct reply port per boot (the dead letter IS the tuple;
+				 * renaming it every beat buys nothing), lifetime budget 4. */
+				{
+					static unsigned gA99Budget = 4;
+					static uint64_t gA99Seen[4];
+					static unsigned gA99N;
+					uint64_t replyv = w->rdesc_lport;
+					unsigned a99i, a99dupe = 0;
+					if (gA99Budget != 0u && replyv != 0 &&
+					    w->rdesc_kmc > 0) {
+						for (a99i = 0; a99i < gA99N; a99i++) {
+							if (gA99Seen[a99i] == replyv) {
+								a99dupe = 1;
+							}
+						}
+						if (a99dupe == 0) {
+							ipc_port_t reply =
+							    (ipc_port_t)(uintptr_t)replyv;
+							gA99Budget--;
+							if (gA99N < 4u) {
+								gA99Seen[gA99N++] = replyv;
+							}
+							if (!fuxi_kptr_ok((const void *)
+							    (uintptr_t)reply)) {
+								snprintf(db, sizeof(db),
+								    "[fuxi-ui]   %s[%d] "
+								    "U-RMSG port=0x%llx "
+								    "reply=0x%llx BAD-KPTR\n",
+								    kWatchedProcs[i], w->pid,
+								    (unsigned long long)
+								    w->rdesc_send,
+								    (unsigned long long)replyv);
+								fuxi_emit(db);
+							} else {
+								char rname[64];
+								int rerr = 0;
+								uint64_t robj = 0, rtask = 0;
+								unsigned ntask = 0;
+								natural_t srt = 0, sor = 0;
+								uint32_t kmcT = 0;
+								uint64_t rnd[8];
+								int rpid = -1;
+								char a99svc[48];
+								uint64_t rctx = 0, lctx99 = 0;
+								unsigned dom99 = 0, n99;
+								int selfp = (replyv ==
+								    w->rdesc_send) ? 1 : 0;
+								a99svc[0] = '\0';
+								rname[0] = '\0';
+								for (n99 = 0; n99 < 8u; n99++) {
+									rnd[n99] = 0;
+								}
+								(void) fuxi_port_owner_name(
+								    reply, rname,
+								    (unsigned)sizeof(rname),
+								    &rerr, &robj, &rtask,
+								    &ntask, &srt, &sor,
+								    &kmcT, rnd);
+								for (n99 = 0; n99 <
+								    gFuxiTaskListCount; n99++) {
+									if (gFuxiTaskList[n99].task
+									    == (uint64_t)rtask) {
+										rpid = gFuxiTaskList[
+										    n99].pid;
+										break;
+									}
+								}
+								rctx = (uint64_t)(uintptr_t)
+								    reply->ip_context;
+								if (rctx != 0 && (rctx & 7u) == 0 &&
+								    fuxi_kptr_ok(
+								    (const void *)
+								    (uintptr_t)rctx)) {
+									const struct
+									    fuxi_ispl_mirror *lb99 =
+									    (const struct
+									    fuxi_ispl_mirror *)
+									    (uintptr_t)rctx;
+									lctx99 = (uint64_t)
+									    lb99->
+									    ispl_launchd_context;
+									if (lctx99 != 0 &&
+									    lctx99 == rctx) {
+										dom99 = (unsigned)(
+										    lb99->ispl_domain &
+										    0xffu);
+										const char *sn99 =
+										    (const char *)
+										    (uintptr_t)FUXI_RAW(
+										    lb99->
+										    ispl_service_name);
+										if (fuxi_kptr_ok(sn99)) {
+											while (n99 <
+											    sizeof(a99svc) - 1) {
+												char c = sn99[n99];
+												if (c == '\0') {
+													break;
+												}
+												a99svc[n99] =
+												    (c >= ' ' &&
+												    c < 127) ? c
+												    : '?';
+												n99++;
+											}
+											a99svc[n99] = '\0';
+										}
+									}
+								}
+								snprintf(db, sizeof(db),
+								    "[fuxi-ui]   %s[%d] "
+								    "U-RMSG streak=%u "
+								    "send=0x%llx kid=%lld "
+								    "ksz=%u kmc=%u "
+								    "reply=0x%llx %s "
+								    "rerr=%d robj=0x%llx "
+								    "rtask=0x%llx ntasks=%u "
+								    "%s rpid=%d rctx=0x%llx "
+								    "dom=%u svc=%s\n",
+								    kWatchedProcs[i], w->pid,
+								    w->rdesc_streak,
+								    (unsigned long long)
+								    w->rdesc_send,
+								    (long long)w->rdesc_kid,
+								    (unsigned)w->rdesc_ksz,
+								    (unsigned)w->rdesc_kmc,
+								    (unsigned long long)replyv,
+								    selfp ? "SI_SELF_REPLY" : "-",
+								    rerr,
+								    (unsigned long long)robj,
+								    (unsigned long long)rtask,
+								    ntask,
+								    rname[0] != '\0' ? rname : "?",
+								    rpid,
+								    (unsigned long long)rctx,
+								    dom99,
+								    a99svc[0] != '\0' ? a99svc : "?");
+								fuxi_emit(db);
+							}
+						}
+					}
+				}
 				}
 			}
 		}
