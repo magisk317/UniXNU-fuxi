@@ -1494,7 +1494,12 @@ fuxi_ulink_wq(thread_t ot, const char *pn, int pid)
  * 6 - never coupled to J2's read budget. Every pointer hop FUXI_RAW
  * behind fuxi_kptr_ok; zero ptrauth auth, zero copyin/copyinstr, zero
  * locks. */
-static unsigned gRnameBudget = 6;
+/* fuxi(a102): the a101 ride spent the six-shot window before
+ * the backboardd receive leg (rport 0x5f07) ever surfaced - the leg-
+ * appearance lottery (fold92). Window widened 6->10; the emission stays
+ * (slot,name)-deduped per boot, so the widen costs rows only on legs
+ * that actually spoke. */
+static unsigned gRnameBudget = 10;
 struct fuxi_rname_key {
 	unsigned wslot;
 	mach_port_name_t name;
@@ -2705,6 +2710,218 @@ fuxi_exec_base(vm_map_t map)
 
 static uint32_t g_fsc_roster_suppressed;
 
+/* fuxi(a102) K-LD-NAMED: census of launchd's OWN bootstrap namespace. The
+ * a101 verdict (fold92) exhausted the Mach-name layer in both directions:
+ * the stuck request rides sharingd's self-minted unlabeled right
+ * (U-RECV-RNAME rerr=-4) and launchd's holding port rides unlabeled too
+ * (U-RPH-SUM wmade=73 svc= empty). The debt lives one layer down, at the
+ * XPC-connection / launchd connection-activation plane. This knife walks
+ * launchd's own ipc table and surfaces every ispl-labeled (service-
+ * registered) port of the Sharing family with its dead-letter shape. The
+ * walk is the proven rphold lock-free table ride (fuxi_is_table +
+ * ipc_entry_table_count/get + IE_BITS_TYPE gate + FUXI_RAW + fuxi_kptr_ok
+ * per hop, SEND-family entries - a bootstrap registration publishes a send
+ * right into launchd's table, the same filter rphold rode); the label read
+ * is the a28 ispl self-verify ladder verbatim. Bandwidth: two walks per
+ * boot (first launchd sighting + one mature re-walk at t>=300, the J3
+ * shape); the late pass reprints only rows whose (kmc,kid,kls,pset) moved
+ * against the early snapshot - gate tables live OUTSIDE gSnap (66b lesson)
+ * and NOTHING prints per beat. Leg counts self-report on the SUM row:
+ * unlabeled (ctx==0, self-minted), mirrorfail (ctx readable but the ispl
+ * self-verify fails), unnamed (mirror valid, service string unreadable),
+ * dead (object ptr fails fuxi_kptr_ok or a non-port io_type).
+ * Fork readout (row-level): MATCH=1 kmc>0 = dead letters pile ON the
+ * activation port itself -> launchd's handoff is the dead end (positive
+ * proof); MATCH=1 kmc=0 = port clean, the client never reached it -> the
+ * client talks to sharingd's own port (retarget the instrument); labeled>0
+ * with MATCH=0 = the registration shape changed (disproves a74's kr=0x0
+ * registration); labeled=0 = no ispl-labeled port in launchd's table at
+ * all (wrong layer assumption, re-scout). Zero ptrauth auth, zero copyin,
+ * zero locks; every hop FUXI_RAW behind fuxi_kptr_ok (a25/a26 doctrine). */
+static unsigned gLdNamedBudget = 2;      /* walks per boot: early + late */
+static unsigned gLdNamedRowBudget = 64;  /* printed U-LAUNCHD-NAMED rows */
+static unsigned gLdPass;                 /* 0=none 1=early done 2=late done */
+struct fuxi_ld_prev {
+	uint32_t idx;
+	natural_t kmc;
+	long long kid;
+	uint64_t kls;
+	uint32_t pset;
+};
+static struct fuxi_ld_prev gLdPrev[64];
+static unsigned gLdPrevN;
+
+static void
+fuxi_ld_named_census(struct fuxi_watch_row *wr, unsigned wslot,
+    ipc_space_t space)
+{
+	char db[256];
+	char nm[40];
+	ipc_entry_table_t table;
+	uint32_t count, idx;
+	unsigned scanned = 0, labeled = 0, sharing = 0, unlabeled = 0;
+	unsigned mirrorfail = 0, unnamed = 0, dead = 0, trunc = 0;
+	unsigned rows_this_pass = 0, late;
+
+	if (strcmp(kWatchedProcs[wslot], "launchd") != 0 || space == NULL ||
+	    gLdNamedBudget == 0u || gLdPass >= 2u) {
+		return;
+	}
+	if (gLdPass == 1u && gFuxiLastSec < 300u) {
+		return;		/* the late walk waits for the maturity window */
+	}
+	late = (gLdPass == 1u) ? 1u : 0u;
+	gLdNamedBudget--;
+
+	table = fuxi_is_table(space);
+	if (!fuxi_kptr_ok(table)) {
+		snprintf(db, sizeof(db), "[fuxi-ulink] U-LAUNCHD-NAMED-SUM "
+		    "pid=%d pass=%u leg=-1 no-table scanned=0\n",
+		    wr->pid, late);
+		fuxi_emit(db);
+		gLdPass++;
+		return;
+	}
+	count = (uint32_t)ipc_entry_table_count(table);
+	if (count > 4096u) {
+		count = 4096u;
+		trunc = 1;
+	}
+	for (idx = 1; idx < count; idx++) {
+		ipc_entry_t entry = ipc_entry_table_get(table, idx);
+		uint32_t type, kbits = 0, ksz = 0, pset;
+		ipc_port_t o;
+		uint64_t ctx, kls;
+		natural_t kmc;
+		long long kid = -1;
+		int wmade = -1, match, pi, same = 0;
+		const struct fuxi_ispl_mirror *lbl;
+		const char *sn;
+		ipc_kmsg_t kmsg;
+
+		if (entry == NULL) {
+			continue;
+		}
+		scanned++;
+		type = (uint32_t)IE_BITS_TYPE(entry->ie_bits);
+		if ((type & MACH_PORT_TYPE_SEND) == 0) {
+			continue;
+		}
+		o = (ipc_port_t)(uintptr_t)FUXI_RAW(entry->ie_port);
+		if (!fuxi_kptr_ok(o) ||
+		    !io_is_any_port_type(o->ip_object.io_type) ||
+		    io_is_kobject_type(o->ip_object.io_type)) {
+			dead++;
+			continue;
+		}
+		ctx = (uint64_t)(uintptr_t)FUXI_RAW(o->ip_context);
+		nm[0] = '\0';
+		if (ctx == 0 || (ctx & 7u) != 0 ||
+		    !fuxi_kptr_ok((const void *)(uintptr_t)ctx)) {
+			unlabeled++;
+		} else {
+			lbl = (const struct fuxi_ispl_mirror *)
+			    (uintptr_t)ctx;
+			if ((uint64_t)lbl->ispl_launchd_context != ctx) {
+				mirrorfail++;
+			} else {
+				sn = (const char *)(uintptr_t)FUXI_RAW(
+				    lbl->ispl_service_name);
+				if (fuxi_kptr_ok(sn)) {
+					unsigned n;
+					for (n = 0; n < sizeof(nm) - 1; n++) {
+						char c = sn[n];
+						if (c == '\0') {
+							break;
+						}
+						nm[n] = (c >= ' ' &&
+						    c < 127) ? c : '?';
+					}
+					nm[n] = '\0';
+				}
+				if (nm[0] == '\0') {
+					unnamed++;
+				} else {
+					labeled++;
+				}
+			}
+		}
+		/* The Sharing family is the only row class this knife
+		 * prints; every other labeled port feeds the SUM counts
+		 * (their counts still fork the layer question, and the
+		 * unlabeled/mirrorfail/unnamed legs split WHY a table
+		 * port has no name). Case-insensitive house substring
+		 * (strcasestr is not this file's vocabulary - two
+		 * passes instead). */
+		match = (nm[0] != '\0' && (strnstr(nm, "Sharing", sizeof(nm)) != NULL ||
+		    strnstr(nm, "sharing", sizeof(nm)) != NULL)) ? 1 : 0;
+		if (match == 0) {
+			continue;
+		}
+		sharing++;
+		kmc = (natural_t)o->ip_messages.imq_msgcount;
+		kls = (uint64_t)(uintptr_t)FUXI_RAW(o->ip_klist.slh_first);
+		pset = ip_in_pset(o) ? 1u : 0u;
+#if MACH_ASSERT
+		wmade = (int)o->ip_made_pid;
+#endif
+		kmsg = (ipc_kmsg_t)FUXI_RAW(
+		    o->ip_messages.imq_messages.head);
+		if (fuxi_kptr_ok(kmsg)) {
+			mach_msg_header_t *kh = ikm_header(kmsg);
+			if (fuxi_kptr_ok(kh)) {
+				kid = (long long)kh->msgh_id;
+				ksz = (uint32_t)kh->msgh_size;
+				kbits = (uint32_t)kh->msgh_bits;
+			}
+		}
+		if (late != 0u) {	/* change gate against the snapshot */
+			for (pi = 0; (unsigned)pi < gLdPrevN; pi++) {
+				if (gLdPrev[pi].idx != idx) {
+					continue;
+				}
+				same = (gLdPrev[pi].kmc == kmc &&
+				    gLdPrev[pi].kid == kid &&
+				    gLdPrev[pi].kls == kls &&
+				    gLdPrev[pi].pset == pset);
+				break;
+			}
+			if (same != 0) {
+				continue;
+			}
+		}
+		if (late == 0u && gLdPrevN <
+		    sizeof(gLdPrev) / sizeof(gLdPrev[0])) {
+			gLdPrev[gLdPrevN].idx = idx;
+			gLdPrev[gLdPrevN].kmc = kmc;
+			gLdPrev[gLdPrevN].kid = kid;
+			gLdPrev[gLdPrevN].kls = kls;
+			gLdPrev[gLdPrevN].pset = pset;
+			gLdPrevN++;
+		}
+		if (gLdNamedRowBudget == 0u) {
+			continue;	/* counted, not printed */
+		}
+		gLdNamedRowBudget--;
+		rows_this_pass++;
+		snprintf(db, sizeof(db), "[fuxi-ulink] U-LAUNCHD-NAMED "
+		    "pass=%u idx=%u svc=%s kmc=%u kid=%lld kbits=0x%x "
+		    "ksz=%u kls=0x%llx pset=%u made=%d ctx=0x%llx MATCH=1\n",
+		    late, (unsigned)idx, nm, (unsigned)kmc, kid, kbits, ksz,
+		    (unsigned long long)kls, pset, wmade,
+		    (unsigned long long)ctx);
+		fuxi_emit(db);
+	}
+	snprintf(db, sizeof(db), "[fuxi-ulink] U-LAUNCHD-NAMED-SUM "
+	    "pid=%d pass=%u scanned=%u labeled=%u sharing=%u unlabeled=%u "
+	    "mirrorfail=%u unnamed=%u dead=%u rows=%u trunc=%u "
+	    "budget_left=%u\n",
+	    wr->pid, late, scanned, labeled, sharing, unlabeled, mirrorfail,
+	    unnamed, dead, rows_this_pass, trunc, gLdNamedBudget);
+	fuxi_emit(db);
+	gLdPass++;
+}
+
 static int
 scan_proc(proc_t p, void *arg)
 {
@@ -3146,6 +3363,10 @@ scan_proc(proc_t p, void *arg)
 	 * budget-capped inside - no unconditional emission). */
 	if (wr) {
 		fuxi_c515_census(wr, (unsigned)widx, task, space);
+		/* fuxi(a102) K-LD-NAMED: launchd bootstrap-namespace
+		 * census - launchd row only, two walks + row budget
+		 * capped inside, never per beat. */
+		fuxi_ld_named_census(wr, (unsigned)widx, space);
 	}
 	if (space) {
 		is_release(space);
