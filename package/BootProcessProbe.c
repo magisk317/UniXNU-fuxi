@@ -140,6 +140,13 @@ struct fuxi_watch_row {
 	unsigned slide;
 	uint64_t exec_base;  /* fuxi(158): lowest executable vm_map entry = PIE load base */
 	uint64_t wr_task;     /* fuxi(a32): the task_t of this proc (krname match) */
+	/* fuxi(a90) K1: same-name duplicate-instance bookkeeping.
+	 * The single watch row is first-wins by design; a89 proved that
+	 * structurally hides extras (kqueue owner sharingd[327] was
+	 * invisible on every face). 0 = no dup seen this snapshot. */
+	int dup_pid;
+	uint64_t dup_fp;
+	unsigned dup_thr;
 	/* Main thread (first thread in task->threads) */
 	int has_main;
 	uint64_t main_tid;
@@ -1008,14 +1015,43 @@ static void fuxi_ulink_rphold(ipc_port_t wedged, const char *pn,
 static void
 fuxi_ulink_main(struct fuxi_watch_row *wr, unsigned wslot)
 {
-	if (gUlinkBudget == 0u || wr->main_trap != 515 ||
-	    wr->main_wait_ev == 0 || wr->main_opt == 0) {
+	/* fuxi(a92) K-ANYWAIT: a91 verdict (R267) - the ulock park MIGRATED
+	 * between threads across boots. a90: main(tid454) sat trap=515 with
+	 * the ull holder tid4655 on -47; a91 flipped it - main(tid441) sat
+	 * -47 (mach receive on its own 0xa603, dp/rp named by the rdesc
+	 * path) and worker tid4597 held the 515 ulock wait (wev=ull). The
+	 * old main_trap==515 gate is a per-boot ROLE assignment, not an
+	 * invariant: a91 rode fully armed (IMG tokens verified) but the
+	 * gate never opened. Generalize: scan the thread table - already
+	 * filled by fuxi_thr_table's walk before this runs - for ANY
+	 * watched thread with trap==515 and a non-zero wait event; that
+	 * wev is the ts_waitq event = ull pointer, exactly the a78 decode
+	 * for main. wti/wtid name which thread shape rode. Thread order
+	 * keeps the a90 main-first shape winning when both exist; single
+	 * first-waiter shot (a91 showed exactly one). match= is only
+	 * meaningful for the main waiter (opt captured for main only);
+	 * -1 = a worker holds the wait. db grows 256->384 for the wider
+	 * header so the otask/onm tail is not squeezed out. */
+	unsigned wti = 0xFFFFFFFFu;
+	{
+		unsigned thi;
+		for (thi = 0; thi < wr->thr_n; thi++) {
+			if (wr->thr[thi].trap == 515 &&
+			    wr->thr[thi].wev != 0) {
+				wti = thi;
+				break;
+			}
+		}
+	}
+	if (gUlinkBudget == 0u || wti == 0xFFFFFFFFu) {
 		return;
 	}
 	gUlinkBudget--;
 	thread_t uot = NULL;
-	const uint64_t ullp = wr->main_wait_ev;
-	char db[256];
+	const uint64_t ullp = wr->thr[wti].wev;
+	const int wmain = (wr->has_main &&
+	    wr->main_tid == wr->thr[wti].tid) ? 1 : 0;
+	char db[384];
 	int o;
 	if ((ullp & 7u) != 0 ||
 	    !fuxi_kptr_ok((const volatile void *)(uintptr_t)ullp)) {
@@ -1029,10 +1065,13 @@ fuxi_ulink_main(struct fuxi_watch_row *wr, unsigned wslot)
 	const uint64_t key_addr = ull[1];
 	const uint32_t ktype = (uint32_t)(ull[3] & 0xFFFFFFFFu);
 	o = snprintf(db, sizeof(db),
-	    "[fuxi-ulink] %s[%d] ull=0x%llx key=0x%llx type=%u match=%d",
+	    "[fuxi-ulink] %s[%d] ull=0x%llx key=0x%llx type=%u wti=%u "
+	    "wtid=%llu match=%d",
 	    kWatchedProcs[wslot], wr->pid, (unsigned long long)ullp,
-	    (unsigned long long)key_addr, ktype,
-	    key_addr == wr->main_opt ? 1 : 0);
+	    (unsigned long long)key_addr, ktype, wti,
+	    (unsigned long long)wr->thr[wti].tid,
+	    (wmain != 0 && key_addr == wr->main_opt) ? 1 :
+	    (wmain != 0 ? 0 : -1));
 	if (o < 0 || o >= (int)sizeof(db) - 48) {
 		fuxi_emit(db);
 		return;
@@ -1046,12 +1085,45 @@ fuxi_ulink_main(struct fuxi_watch_row *wr, unsigned wslot)
 	} else {
 		const thread_t ot = (thread_t)(uintptr_t)owner;
 		uot = ot;
+		/* fuxi(a91) K-HOLDER: name WHAT the ulock holder thread parks
+		 * on. R266 converged the WiFi-4099 head-blocker to
+		 * sharingd[73] itself: main waits on a ulock whose ull owner
+		 * is tid 4655 of the SAME task (a90 U-OWNER otid=4655
+		 * opid=73), and a89 rode the same tuple (otid=4914). The
+		 * per-snapshot thread walk already captured every thread's
+		 * saved state into wr->thr[] (tid/st/pri/trap/pc/lr/fp/wev)
+		 * BEFORE fuxi_ulink fires (ulink runs post-walk on
+		 * main_trap==515), so the holder decode is a pure print
+		 * increment: match ot->thread_id in the table, echo its
+		 * trap/pc/lr. trap=515 => holder itself ulock-parked
+		 * (second lock: chase its opt uaddr next ride); -47/368/375
+		 * families decode offline; ohit=0 => holder lives in another
+		 * task (cross-task holder, new face). Zero new kernel
+		 * reads: this rides bytes the observer already copied. */
+		int ohit = 0;
+		int64_t otrap = 0;
+		uint64_t opc = 0, olr = 0;
+		{
+			unsigned thi;
+			for (thi = 0; thi < wr->thr_n; thi++) {
+				if (wr->thr[thi].tid == ot->thread_id) {
+					ohit = 1;
+					otrap = wr->thr[thi].trap;
+					opc = wr->thr[thi].pc;
+					olr = wr->thr[thi].lr;
+					break;
+				}
+			}
+		}
 		o += snprintf(db + o, sizeof(db) - (size_t)o,
-		    " U-OWNER otid=%llu ost=0x%x opri=%d owev=0x%llx ocont=0x%llx",
+		    " U-OWNER otid=%llu ost=0x%x opri=%d owev=0x%llx ocont=0x%llx"
+		    " ohit=%d otrap=%lld opc=0x%llx olr=0x%llx",
 		    (unsigned long long)ot->thread_id, (unsigned)ot->state,
 		    ot->sched_pri,
 		    (unsigned long long)(uint64_t)ot->wait_event,
-		    (unsigned long long)(uint64_t)ot->continuation);
+		    (unsigned long long)(uint64_t)ot->continuation,
+		    ohit, (long long)otrap,
+		    (unsigned long long)opc, (unsigned long long)olr);
 		if (o < (int)sizeof(db) - 48) {
 			const uint64_t otask = (uint64_t)(uintptr_t)ot->t_tro->tro_task;
 			unsigned zi;
@@ -1448,6 +1520,30 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 			}
 			hit = (lport != 0 && lport ==
 				    (uint64_t)(uintptr_t)wedged) ? 1 : 0;
+			/* fuxi(a91) K-KSTR: four-char-code decode of msgh_id
+			 * beside the decimal kid. R266 lesson: the a89/a90
+			 * kid=1999646836 pile-up sat on ONE ride before the
+			 * offline split finally read 0x77303074='w00t' (the
+			 * XPC connection handshake magic) - the identity was
+			 * self-evident the moment it printed. Decode only
+			 * when all four bytes are printable ASCII; else the
+			 * token stays empty (E-16 family insurance). */
+			char kstr[5];
+			{
+				const uint32_t kv32 = (uint32_t)kid;
+				unsigned kb;
+				kstr[0] = '\0';
+				for (kb = 0u; kb < 4u; kb++) {
+					const char c = (char)((kv32 >>
+					    (24 - 8 * kb)) & 0xffu);
+					if (c < ' ' || c > '~') {
+						kstr[0] = '\0';
+						break;
+					}
+					kstr[kb] = c;
+					kstr[kb + 1u] = '\0';
+				}
+			}
 			if (hit != 0) {
 					hits++;
 			}
@@ -1455,12 +1551,13 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 					gPeerRowBudget--;
 					snprintf(db, sizeof(db), "[fuxi-ulink] U-PEER-Q "
 						    "%s[%d] idx=%u pos=%u bits=0x%x "
-						    "port=0x%llx kmc=%u kid=%lld ksz=%u "
+						    "port=0x%llx kmc=%u kid=%lld kstr=%s ksz=%u "
 						    "kbits=0x%x lport=0x%llx hit=%d made=%d "
 						    "ctx=0x%llx svc=%s pset=%u kls=0x%llx rname=%u\n",
 						    pn, pid, (unsigned)idx, pos, type,
 						    (unsigned long long)qv, kmcq,
-						    (long long)kid, ksz, kbits,
+						    (long long)kid, kstr, ksz,
+						    kbits,
 						    (unsigned long long)lport, hit, made,
 						    (unsigned long long)ctx, nm, pq_pset,
 				    (unsigned long long)pq_kls, pq_rname);
@@ -1559,6 +1656,10 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 					    (const void *)(uintptr_t)kqv)) {
 						const volatile uint64_t *kv;
 						int n3, w3, opid, sigok, sigok2, hits;
+						int opidv = -1; /* fuxi(a91)
+						                 * K-HYG: real
+						                 * pid of the
+						                 * kqueue owner */
 						const char *onm;
 						uint64_t cand, pcv;
 						kv = (const volatile uint64_t *)
@@ -1620,11 +1721,14 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 								    == cand) {
 									onm = gFuxiTaskList[
 									    opid].name;
+									opidv = gFuxiTaskList[
+									    opid].pid;
 									break;
 								}
 							}
 							if (onm[0] == '?') {
 								opid = -1;
+								opidv = -1;
 							}
 						}
 						n3 = snprintf(db, sizeof(db),
@@ -1632,7 +1736,7 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 						    "idx=%u kq=0x%llx sig=%d "
 						    "kkn=0x%llx qidx=%u bq=0x%llx "
 						    "sig2=%d hits=%d kqp=0x%llx "
-						    "owner=%s[%d] st=0x%x lvl=%u "
+						    "owner=%s[pid=%d oi=%d] st=0x%x lvl=%u "
 						    "cnt=%u knl=0x%llx knst=0x%x "
 						    "qovr=%u fd=%u",
 						    pn, pid, (unsigned)idx,
@@ -1641,7 +1745,7 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 						    (unsigned long long)bq, sigok2,
 						    hits,
 						    (unsigned long long)cand,
-						    onm, opid,
+						    onm, opidv, opid,
 						    (unsigned)(kv[2] & 0xffffu),
 						    (unsigned)((kv[2] >> 16) &
 						    0xffffu),
@@ -1667,9 +1771,11 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 										    db + (size_t)n3,
 										    sizeof(db) -
 										    (size_t)n3,
-										    "M(%s)",
+										    "M(%s/%d)",
 										    gFuxiTaskList[
-										    opid].name);
+										    opid].name,
+										    gFuxiTaskList[
+										    opid].pid);
 										break;
 									}
 								}
@@ -1731,6 +1837,7 @@ fuxi_ulink_rphold(ipc_port_t wedged, const char *pn, int pid,
 	char nm[40];
 	unsigned ti;
 	unsigned holders = 0, scanned_tasks = 0;
+	unsigned trunc_tasks = 0;
 	unsigned budget = 400000u;
 	int budget_hit = 0;
 
@@ -1782,6 +1889,7 @@ fuxi_ulink_rphold(ipc_port_t wedged, const char *pn, int pid,
 		count = (uint32_t)ipc_entry_table_count(table);
 		if (count > 4096u) {
 				count = 4096u;
+				trunc_tasks++;
 		}
 		for (idx = 1; idx < count; idx++) {
 			ipc_entry_t entry = ipc_entry_table_get(table, idx);
@@ -1822,8 +1930,10 @@ fuxi_ulink_rphold(ipc_port_t wedged, const char *pn, int pid,
 		}
 	}
 	snprintf(db, sizeof(db), "[fuxi-ulink] U-RPH-SUM %s[%d] "
-		    "holders=%u tasks=%u budget_left=%u exhausted=%d\n",
-		    pn, pid, holders, scanned_tasks, budget, budget_hit);
+			"holders=%u tasks=%u trunc=%u budget_left=%u "
+			"exhausted=%d\n",
+			pn, pid, holders, scanned_tasks, trunc_tasks, budget,
+			budget_hit);
 	fuxi_emit(db);
 }
 
@@ -2017,6 +2127,28 @@ scan_proc(proc_t p, void *arg)
 	}
 
 	struct fuxi_watch_row *wr = (widx >= 0) ? &ctx->watched[widx] : NULL;
+	if (wr != NULL && wr->present && wr->pid != pid) {
+		/* fuxi(a90) K1 DUP-NAME: one event per boot per name
+		 * (static latch: the wr census fields reset per
+		 * snapshot so they cannot serve as the latch). */
+		static uint8_t gDupFired[sizeof(kWatchedProcs) /
+		    sizeof(kWatchedProcs[0])];
+
+		if (!gDupFired[widx]) {
+			gDupFired[widx] = 1;
+			char dd[160];
+
+			snprintf(dd, sizeof(dd),
+				"[fuxi-ulink] U-DUPNAME %s first=%d dup=%d "
+				"dup_fp=%lluMB dup_thr=%u\n",
+				kWatchedProcs[widx], wr->pid, pid,
+				(unsigned long long)(fp_bytes >> 20), total_thr);
+			fuxi_emit(dd);
+		}
+		wr->dup_pid = pid;
+		wr->dup_fp = fp_bytes;
+		wr->dup_thr = total_thr;
+	}
 	if (wr && !wr->present) {
 		wr->present = 1;
 		wr->pid = pid;
@@ -2572,6 +2704,15 @@ fuxi_stall_diag_tick(unsigned sec)
 		    (unsigned long long)w->main_pc, (unsigned long long)w->main_lr,
 		    (unsigned long long)w->exec_base, sec);
 		fuxi_emit(ul);
+		if (w->dup_pid != 0) {
+			char dpb[128];
+
+			snprintf(dpb, sizeof(dpb),
+				"[fuxi-ui] DUP %s[%d] fp=%lluMB thr=%u\n",
+				kWatchedProcs[i], w->dup_pid,
+				(unsigned long long)(w->dup_fp >> 20), w->dup_thr);
+			fuxi_emit(dpb);
+		}
 		if (w->present && strncmp(kWatchedProcs[i], "SpringBoard", 12) == 0) {
 			char ln[80];
 
