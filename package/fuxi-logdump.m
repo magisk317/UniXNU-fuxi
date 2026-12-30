@@ -65,6 +65,16 @@ static const char *const kDefaultProcesses[] = {
     // captures - the request dies upstream of the capture agent, so watch the
     // ControlCenter toggle and the Fig/media layer that owns it).
     "Camera", "mediaserverd", "mediaremoted", "ControlCenter",
+    // fuxi(a102): WiFi-password Availability client watch. a99 (R283) caught
+    // Preferences eating 3x "Availability check timed out" + NSCocoaErrorDomain
+    // 4099 on com.apple.SharingServices while sharingd itself main-parked; the
+    // Mach-name layer is since exhausted (a101/a102), so the client-side XPC
+    // chatter in the 40 s window must speak from user land too. The iOS-27
+    // wifi-pane/sheet host is the WirelessApplications family on the org port;
+    // the exact 4099 client is INFERRED, not proven, so the roster carries
+    // deliberate extras (a watch entry costs bandwidth only when that proc
+    // emits critical/error/fault lines).
+    "WirelessApplications", "preferencesd", "AppSupport", "UserEventAgent",
     "NativeAdrenoMetalPlugin.dylib",
 };
 static char gProcesses[96][48];
