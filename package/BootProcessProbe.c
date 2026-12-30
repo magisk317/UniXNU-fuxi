@@ -1459,6 +1459,170 @@ fuxi_ulink_wq(thread_t ot, const char *pn, int pid)
 	}
 }
 
+/* fuxi(a101) K-NAMED-RECV: name the port the parked receiver addressed.
+ * a100 J2 proved the shape: the ulock holder of the 515-parked thread
+ * itself sits in mach-receive (-47) on a request (sharingd otid=4710
+ * rport=0x600f size=0; backboardd otid=437 rport=0x5f07 id=0x10000000) -
+ * lock held across blocking receive. The rport there is a name in the
+ * HOLDER's own space, and the J2 gate (ohit==1) puts the holder inside
+ * the task whose referenced space the census call site passes down, so
+ * the lookup runs in the right space with zero borrowed-task tricks.
+ * Table read rides the house lock-free lookup ipc_entry_lookup (a33/
+ * a34/72b precedent from this very context, ~15 proven rides a26-a34):
+ * this generation is DIRECT-INDEX - ipc_entry.c:169 index = name >> 8
+ * (port.h:278), name's low 8 bits carry the generation tag (port.h:279),
+ * generation+type gated inside the lookup (ipc_entry.c:176-177) - the
+ * feed's hash table (ipc_entry.h ie_index/ie_dist) maps object-to-name
+ * and plays NO part in this path. A gen-tag miss surfaces as the honest
+ * rerr=-2 and the entry is gone anyway; bits= prints the raw entry bits
+ * where readable. The ie_port object pointer is validated with
+ * fuxi_kptr_ok BEFORE any touch (house order: a33 objv check, 72b
+ * send-port check), then the object type rides the kernel's own macros -
+ * any-port and not-kobject (ipc_object.h:294-297, enum IOT_* in
+ * ipc_types.h:224-256: service/connection/notification ports are their
+ * own IOT classes, which is exactly why equality against one value would
+ * reject the very ports this hunts; IKOT_* kobjects like task ports are
+ * refused), and the entry bits carry a send or receive right (its
+ * cross-check pair). The io_type scalar read is the proven lock-free
+ * shape (cf. the 72b rdesc_stype read). The service label reuses the
+ * a28 ispl self-verify ladder verbatim. Gate codes self-report on the
+ * one line it prints: rerr=-1 no space (NULL space arg), -2 name not in
+ * table (index out of table or gen mismatch), -3 entry not a live port
+ * (bogus object pointer, port set, kobject, or no send/receive right),
+ * -4 no readable ispl label (self-minted port: the honest sharingd
+ * answer), -5 budget spent. Dedup per (slot,name) per boot, own budget
+ * 6 - never coupled to J2's read budget. Every pointer hop FUXI_RAW
+ * behind fuxi_kptr_ok; zero ptrauth auth, zero copyin/copyinstr, zero
+ * locks. */
+static unsigned gRnameBudget = 6;
+struct fuxi_rname_key {
+	unsigned wslot;
+	mach_port_name_t name;
+};
+static struct fuxi_rname_key gRecvNameSeen[16];
+static unsigned gRecvNameN;
+
+static void
+fuxi_recv_rname(const char *pn, int pid, uint64_t otid,
+    mach_port_name_t name, ipc_space_t space, unsigned wslot)
+{
+	char nm[40];
+	char db[256];
+	unsigned bucket = (unsigned)(name & 0xffu);
+	unsigned ie_idx = (unsigned)(name >> 8);
+	unsigned bits = 0;
+	int rerr;
+
+	nm[0] = '\0';
+	if (gRnameBudget == 0u) {
+		rerr = -5;
+	} else {
+		unsigned ki;
+		int dup = 0;
+
+		for (ki = 0; ki < gRecvNameN; ki++) {
+			if (gRecvNameSeen[ki].wslot == wslot &&
+			    gRecvNameSeen[ki].name == name) {
+				dup = 1;
+				break;
+			}
+		}
+		if (dup != 0) {
+			return;	/* this (proc,name) spoke already */
+		}
+		if (gRecvNameN <
+		    sizeof(gRecvNameSeen) / sizeof(gRecvNameSeen[0])) {
+			gRecvNameSeen[gRecvNameN].wslot = wslot;
+			gRecvNameSeen[gRecvNameN].name = name;
+			gRecvNameN++;
+		}
+		gRnameBudget--;
+		if (space == NULL) {
+			rerr = -1;
+		} else {
+			ipc_entry_t entry = ipc_entry_lookup(space, name);
+
+			if (entry == IE_NULL) {
+				rerr = -2;	/* index or gen gate (feed
+						 * ipc_entry.c:169-179) */
+			} else {
+				ipc_port_t port;
+				uint8_t otype;
+
+				bits = (unsigned)entry->ie_bits;
+				port = (ipc_port_t)(uintptr_t)FUXI_RAW(
+				    entry->ie_port);
+				if (!fuxi_kptr_ok(port)) {
+					rerr = -3;	/* bogus object ptr */
+				} else {
+					otype = port->ip_object.io_type;
+					if (!io_is_any_port_type(otype) ||
+					    io_is_kobject_type(otype) ||
+					    (IE_BITS_TYPE(entry->ie_bits) &
+					    (MACH_PORT_TYPE_SEND |
+					    MACH_PORT_TYPE_RECEIVE))
+					    == 0) {
+						rerr = -3;	/* pset / kobject */
+					} else {
+						const uint64_t ctx =
+						    (uint64_t)(uintptr_t)
+						    FUXI_RAW(port->ip_context);
+
+						rerr = -4;	/* no label */
+						if (ctx != 0 &&
+						    (ctx & 7u) == 0 &&
+						    fuxi_kptr_ok((const void *)
+						    (uintptr_t)ctx)) {
+							const struct
+							    fuxi_ispl_mirror *lbl =
+							    (const struct
+							    fuxi_ispl_mirror *)
+							    (uintptr_t)ctx;
+
+							if ((uint64_t)
+							    lbl->ispl_launchd_context
+							    == ctx) {
+								const char *sn =
+								    (const char *)
+								    (uintptr_t)FUXI_RAW(
+								    lbl->ispl_service_name);
+								unsigned n = 0;
+
+								if (fuxi_kptr_ok(sn)) {
+									while (n <
+									    sizeof(nm) -
+									    1) {
+										char c =
+										    sn[n];
+
+										if (c == '\0') {
+											break;
+										}
+										nm[n++] =
+										    (c >= ' ' &&
+										    c < 127) ? c
+											    : '?';
+									}
+									nm[n] = '\0';
+								}
+								if (nm[0] != '\0') {
+									rerr = 0;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV-RNAME proc=%s[%d] "
+	    "otid=%llu rport=0x%x rsvc=%s bucket=%u ie_idx=%u bits=0x%x "
+	    "rerr=%d\n", pn, pid, (unsigned long long)otid,
+	    (unsigned)name, (rerr == 0 && nm[0] != '\0') ? nm : "?",
+	    bucket, ie_idx, bits, rerr);
+	fuxi_emit(db);
+}
+
 /* fuxi(a100) J1: decoupled trap=515 ulock-holder census. The a92 K-ANYWAIT
  * scan (fuxi_ulink_main) only speaks through fuxi_thr_table's gate - three
  * fixed names AND seen-sightings #1/#9 only - so a 515 park in any other
@@ -1501,7 +1665,8 @@ static unsigned gUrecvBudget = 8;
 static unsigned gUrecvCutFired;
 
 static void
-fuxi_c515_census(struct fuxi_watch_row *wr, unsigned wslot, task_t task)
+fuxi_c515_census(struct fuxi_watch_row *wr, unsigned wslot, task_t task,
+    ipc_space_t space)
 {
 	const char *pn = kWatchedProcs[wslot];
 	unsigned thi;
@@ -1697,6 +1862,11 @@ fuxi_c515_census(struct fuxi_watch_row *wr, unsigned wslot, task_t task)
 			    (unsigned)h.size, (unsigned)h.dest,
 			    (unsigned)h.local, (unsigned)h.id);
 			fuxi_emit(db);
+			/* fuxi(a101) K-NAMED-RECV: name the destination
+			 * the parked holder addressed (own line, own
+			 * budget, gate codes self-reported). */
+			fuxi_recv_rname(pn, wr->pid, otid,
+			    (mach_port_name_t)h.dest, space, wslot);
 		}
 	}
 }
@@ -2975,7 +3145,7 @@ scan_proc(proc_t p, void *arg)
 	 * decode: every watched row, every beat (change-gated and
 	 * budget-capped inside - no unconditional emission). */
 	if (wr) {
-		fuxi_c515_census(wr, (unsigned)widx, task);
+		fuxi_c515_census(wr, (unsigned)widx, task, space);
 	}
 	if (space) {
 		is_release(space);
