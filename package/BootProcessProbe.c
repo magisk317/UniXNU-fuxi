@@ -998,6 +998,90 @@ static struct fuxi_task_slot gFuxiTaskList[FUXI_TASKLIST_MAX];
 static unsigned gFuxiTaskListCount;
 static unsigned gUlinkBudget = 6;
 
+/* fuxi(a93b) K-RECV-NAME: name the process that OWNS a port's receive
+ * right. The ispl label ladder failed on both a92 dead-letter ports
+ * (ctx 0x228 and 0x15e0f4000 both self-verify-fail) and on the a92
+ * U-WQ wait-port (ctx 0x0), so take the object road instead: ip_kobject
+ * -> ipc_space (this gen's struct names its task directly: task_t
+ * is_task, ipc_space.h:149, ptrauth-signed -> FUXI_RAW strip, the house
+ * idiom; no ip-space inflight detour this gen) -> crosswalk the task
+ * through the per-beat gFuxiTaskList snapshot (the same table the [fsc]
+ * roster fills, refilled every beat ahead of the ulink faces). proc_t
+ * is deliberately OPAQUE in this package (line 62), so no live struct
+ * proc field is ever touched: pid and name ride the snapshot's copies.
+ * Spaces of tasks outside the current snapshot (kernel-internal,
+ * already exited, or the beat-zero window) fall out as recvpid=? -
+ * honest unknown. Tagged slots ride FUXI_RAW (raw bits + xpacd mask,
+ * a25/a26 doctrine: never auth); every deref sits behind fuxi_kptr_ok,
+ * so a zone-reused object yields an error code, never a fault. */
+static int
+/* fuxi(a94) K-RECV-ERR: R269 - the (void)-cast helper left 12 rows of
+ * recvpid=? with no gate attribution. The helper now reports its own
+ * failure code plus the raw robj/taskv and the snapshot size on every
+ * path, resolved or not; both callsites print them. */
+fuxi_port_owner_name(ipc_port_t port, char *out, unsigned outlen,
+    int *errp, uint64_t *objp, uint64_t *tvp, unsigned *cntp,
+    natural_t *srp, natural_t *sor, uint32_t *kmp, uint64_t *win)
+{
+	uint64_t robj;
+	ipc_space_t sp;
+	uint64_t taskv;
+	unsigned k;
+	const volatile uint64_t *kb;
+
+	*errp = -1;
+	*objp = 0;
+	*tvp = 0;
+	*cntp = gFuxiTaskListCount;
+	/* fuxi(a95) FIELD-TRIAD+WINDOW: R270 - err=-2 with robj=0 cannot split
+	 * "ip_kobject offset wrong" vs "genuinely a dead-name right".
+	 * This generation has NO ip_bits member (ipc_port.h is restructured
+	 * onto named waitq bitfields), so instead of a kind word read the
+	 * named right fields (ip_srights/ip_sorights/
+	 * ip_messages.imq_msgcount) and an 8-qword window centred on
+	 * &ip_kobject (kb[-2..5]; kb[0]=ip_kobject raw incl. auth tag) -
+	 * the window shows whether the space pointer lives at a neighbour
+	 * offset. Both print unconditionally on the U-RECV-NAME row. */
+	*srp = port->ip_srights;
+	*sor = port->ip_sorights;
+	*kmp = (uint32_t)port->ip_messages.imq_msgcount;
+	kb = (const volatile uint64_t *)(uintptr_t)&port->ip_kobject;
+	for (k = 0; k < 8u; k++) {
+		win[k] = (uint64_t)kb[(int)k - 2];
+	}
+	if (outlen < 40u) {
+		return -1;
+	}
+	out[0] = '\0';
+	robj = (uint64_t)(uintptr_t)FUXI_RAW(port->ip_kobject);
+	*objp = robj;
+	if (robj == 0 || !fuxi_kptr_ok((const volatile void *)(uintptr_t)robj)) {
+		*errp = -2;
+		return -2;
+	}
+	sp = (ipc_space_t)(uintptr_t)robj;
+	taskv = (uint64_t)(uintptr_t)FUXI_RAW(sp->is_task);
+	*tvp = taskv;
+	if (taskv == 0 || !fuxi_kptr_ok((const volatile void *)(uintptr_t)taskv)) {
+		*errp = -5;
+		return -5;
+	}
+	for (k = 0; k < gFuxiTaskListCount; k++) {
+		if (gFuxiTaskList[k].task == taskv) {
+			break;
+		}
+	}
+	if (k >= gFuxiTaskListCount) {
+		*errp = -8;
+		return -8;
+	}
+	*errp = 0;
+	snprintf(out, outlen, "recvpid=%d comm=%16s",
+	    gFuxiTaskList[k].pid, gFuxiTaskList[k].name);
+	return 0;
+}
+
+
 static void fuxi_ulink_wq(thread_t ot, const char *pn, int pid);
 static unsigned gPeerBudget = 2;
 static unsigned gPeerRowBudget = 12;
@@ -1011,6 +1095,18 @@ static void fuxi_ulink_peerq(thread_t ot, const char *pn, int pid,
     ipc_port_t wedged);
 static void fuxi_ulink_rphold(ipc_port_t wedged, const char *pn,
     int pid, uint64_t self_task);
+/* fuxi(a97) K-PDUP: per-boot (port, kid, ksz) seen-table gating the
+ * U-PEER-Q emission. a92-a95 rode the same w00t handshake leftovers
+ * re-emitting full rows + U-RECV-NAME pairs every snapshot (a95 census:
+ * idx102 pos0-5 shown three times inside ONE census). */
+struct fuxi_peer_key {
+	uint64_t qv;
+	int64_t kid;
+	uint32_t ksz;
+	unsigned cnt;
+};
+static struct fuxi_peer_key gPeerKeySeen[16];
+static unsigned gPeerKeyN;
 
 static void
 fuxi_ulink_main(struct fuxi_watch_row *wr, unsigned wslot)
@@ -1230,12 +1326,42 @@ fuxi_ulink_wq(thread_t ot, const char *pn, int pid)
 	rname = (unsigned)p->ip_receiver_name;
 	ctx = (uint64_t)(uintptr_t)FUXI_RAW(p->ip_context);
 	if (o < (int)sizeof(db) - 160) {
+		/* fuxi(a97) K-WQEMPTY: a kmc==0 row cannot carry a kid by
+		 * construction (no kmsg to peek). Make the silence explicit:
+		 * a95 rode "kmc=0" bare and the kid-absence was re-litigated
+		 * offline every single ride. */
 		o += snprintf(db + o, sizeof(db) - (size_t)o,
-		    " port=0x%llx kmc=%u rname=%u ctx=0x%llx\n",
-		    (unsigned long long)portv, kmc, rname,
+		    " port=0x%llx kmc=%u%s rname=%u ctx=0x%llx\n",
+		    (unsigned long long)portv, kmc,
+		    kmc == 0u ? " NO-KMSG" : "", rname,
 		    (unsigned long long)ctx);
 	}
 	fuxi_emit(db);
+	/* fuxi(a93) K-RECV-NAME: the wait-port may be ispl-unlabelled
+	 * (a92: rname=32051 ctx=0x0) - name its owner process. */
+	{
+		char rn[64] = "";
+		int rce = 0;
+		uint64_t rjb = 0, rtv = 0;
+		unsigned ntk = 0;
+		natural_t srt = 0, sor = 0;
+		uint32_t kmcT = 0;
+		uint64_t rnd[8] = { 0 };
+		(void) fuxi_port_owner_name(p, rn, sizeof(rn),
+		    &rce, &rjb, &rtv, &ntk, &srt, &sor, &kmcT, rnd);
+		snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV-NAME %s[%d] wq "
+		    "%s err=%d robj=0x%llx taskv=0x%llx ntasks=%u "
+		    "srt=%u sor=%u kmc=%u win=0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,"
+		    "0x%llx,0x%llx,0x%llx\n", pn, pid,
+		    rn[0] != '\0' ? rn : "recvpid=?", rce,
+		    (unsigned long long)rjb, (unsigned long long)rtv, ntk,
+		    (unsigned)srt, (unsigned)sor, kmcT,
+		    (unsigned long long)rnd[0], (unsigned long long)rnd[1],
+		    (unsigned long long)rnd[2], (unsigned long long)rnd[3],
+		    (unsigned long long)rnd[4], (unsigned long long)rnd[5],
+		    (unsigned long long)rnd[6], (unsigned long long)rnd[7]);
+		fuxi_emit(db);
+	}
 	nm[0] = '\0';
 	svw[0] = svw[1] = svw[2] = svw[3] = svw[4] = svw[5] = 0;
 	nwb2[0] = nwb2[1] = nwb2[2] = nwb2[3] = nwb2[4] = 0;
@@ -1401,6 +1527,8 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 	}
 	unsigned nseen = 0;
 	int seen_ovf = 0;
+	unsigned pdup_supp = 0;	/* fuxi(a97) K-PDUP rows suppressed */
+	int pdup_ovf = 0;		/* seen-table full: emit-all resumed */
 	uint32_t idx;
 	unsigned scanned = 0, sends = 0, uniq = 0, queued = 0, hits = 0;
 	for (idx = 1; idx < count; idx++) {
@@ -1505,6 +1633,7 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 			uint32_t ksz = 0, kbits = 0;
 			uint64_t lport = 0;
 			int hit = 0;
+			int pdup = 0;	/* fuxi(a97): row already printed this boot */
 			if (cur == 0u || (cur & 7u) != 0u ||
 			    !fuxi_kptr_ok((const void *)(uintptr_t)cur)) {
 					break;
@@ -1520,6 +1649,43 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 			}
 			hit = (lport != 0 && lport ==
 				    (uint64_t)(uintptr_t)wedged) ? 1 : 0;
+			/* fuxi(a97) K-PDUP: suppress rows already printed this
+			 * boot. a92-a95 re-printed the same w00t leftovers
+			 * (U-PEER-Q row + U-RECV-NAME pair) every snapshot;
+			 * the a95 census digest showed idx=102 pos0-5 three
+			 * times in ONE file. Row identity = {port, kid, ksz}.
+			 * hit accounting stays in front (hits++ untouched);
+			 * a DUP of a HIT row is never suppressed. Table full
+			 * => emit-all resumes (pdup_ovf honest). */
+			{
+				unsigned ki2;
+				int dupe = 0;
+				const unsigned kcap =
+				    (unsigned)(sizeof(gPeerKeySeen) /
+				    sizeof(gPeerKeySeen[0]));
+				for (ki2 = 0u; ki2 < gPeerKeyN; ki2++) {
+					if (gPeerKeySeen[ki2].qv == qv &&
+					    gPeerKeySeen[ki2].kid == kid &&
+					    gPeerKeySeen[ki2].ksz == ksz) {
+						gPeerKeySeen[ki2].cnt++;
+						dupe = 1;
+						break;
+					}
+				}
+				if (dupe == 0 && gPeerKeyN < kcap) {
+					gPeerKeySeen[gPeerKeyN].qv = qv;
+					gPeerKeySeen[gPeerKeyN].kid = kid;
+					gPeerKeySeen[gPeerKeyN].ksz = ksz;
+					gPeerKeySeen[gPeerKeyN].cnt = 1;
+					gPeerKeyN++;
+				} else if (dupe == 0) {
+					pdup_ovf = 1;
+				}
+				if (dupe != 0 && hit == 0) {
+					pdup = 1;
+					pdup_supp++;
+				}
+			}
 			/* fuxi(a91) K-KSTR: four-char-code decode of msgh_id
 			 * beside the decimal kid. R266 lesson: the a89/a90
 			 * kid=1999646836 pile-up sat on ONE ride before the
@@ -1547,7 +1713,7 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 			if (hit != 0) {
 					hits++;
 			}
-			if (gPeerRowBudget != 0u) {
+			if (pdup == 0 && gPeerRowBudget != 0u) {
 					gPeerRowBudget--;
 					snprintf(db, sizeof(db), "[fuxi-ulink] U-PEER-Q "
 						    "%s[%d] idx=%u pos=%u bits=0x%x "
@@ -1562,6 +1728,41 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 						    (unsigned long long)ctx, nm, pq_pset,
 				    (unsigned long long)pq_kls, pq_rname);
 					fuxi_emit(db);
+			/* fuxi(a93) K-RECV-NAME: name the process holding the
+			 * receive right of this peer port - the silent-service
+			 * candidate (a92: both w00t dead ports lost ispl naming). */
+			{
+				char rn[64] = "";
+				int rce = 0;
+				uint64_t rjb = 0, rtv = 0;
+				unsigned ntk = 0;
+				natural_t srt = 0, sor = 0;
+				uint32_t kmcT = 0;
+				uint64_t rnd[8] = { 0 };
+				(void) fuxi_port_owner_name(
+				    (ipc_port_t)(uintptr_t)qv, rn, sizeof(rn),
+				    &rce, &rjb, &rtv, &ntk, &srt, &sor, &kmcT, rnd);
+				snprintf(db, sizeof(db), "[fuxi-ulink] U-RECV-NAME "
+				    "%s[%d] peer idx=%u pos=%u %s err=%d "
+				    "robj=0x%llx taskv=0x%llx ntasks=%u "
+				    "srt=%u sor=%u kmc=%u win=0x%llx,0x%llx,0x%llx,"
+				    "0x%llx,0x%llx,0x%llx,0x%llx,0x%llx\n",
+				    pn, pid,
+				    (unsigned)idx, pos,
+				    rn[0] != '\0' ? rn : "recvpid=?", rce,
+				    (unsigned long long)rjb,
+				    (unsigned long long)rtv, ntk,
+				    (unsigned)srt, (unsigned)sor, kmcT,
+				    (unsigned long long)rnd[0],
+				    (unsigned long long)rnd[1],
+				    (unsigned long long)rnd[2],
+				    (unsigned long long)rnd[3],
+				    (unsigned long long)rnd[4],
+				    (unsigned long long)rnd[5],
+				    (unsigned long long)rnd[6],
+				    (unsigned long long)rnd[7]);
+				fuxi_emit(db);
+			}
 			}
 			if (pos + 1u >= kmcq) {
 					break;
@@ -1795,8 +1996,8 @@ fuxi_ulink_peerq(thread_t ot, const char *pn, int pid, ipc_port_t wedged)
 	}
 	snprintf(db, sizeof(db), "[fuxi-ulink] U-PEER-SUM %s[%d] "
 	    "count=%u scanned=%u sends=%u uniq=%u queued=%u hits=%u "
-	    "ovf=%d wedged=0x%llx\n", pn, pid, count, scanned, sends,
-	    uniq, queued, hits, seen_ovf,
+	    "ovf=%d supp=%u pdupovf=%d wedged=0x%llx\n", pn, pid, count, scanned, sends,
+	    uniq, queued, hits, seen_ovf, pdup_supp, pdup_ovf,
 	    (unsigned long long)(uint64_t)(uintptr_t)wedged);
 	fuxi_emit(db);
 	if (hits == 0) {
@@ -1931,9 +2132,9 @@ fuxi_ulink_rphold(ipc_port_t wedged, const char *pn, int pid,
 	}
 	snprintf(db, sizeof(db), "[fuxi-ulink] U-RPH-SUM %s[%d] "
 			"holders=%u tasks=%u trunc=%u budget_left=%u "
-			"exhausted=%d\n",
+			"exhausted=%d wmade=%d wctx=0x%llx svc=%s\n",
 			pn, pid, holders, scanned_tasks, trunc_tasks, budget,
-			budget_hit);
+			budget_hit, wmade, (unsigned long long)wctx, nm);
 	fuxi_emit(db);
 }
 
